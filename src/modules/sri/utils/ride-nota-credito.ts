@@ -192,3 +192,57 @@ export function totalesNotaCredito(
   filas.push(['VALOR TOTAL', monto(info.valorModificacion), true]);
   return filas;
 }
+
+/** Campos de infoFactura que usa el resumen del RIDE */
+export interface InfoFacturaTotalesXml {
+  totalSinImpuestos?: string;
+  totalDescuento?: string;
+  totalConImpuestos?: { totalImpuesto?: TotalImpuestoXml | TotalImpuestoXml[] };
+  propina?: string;
+  importeTotal?: string;
+}
+
+/**
+ * Resumen de la factura con una fila por cada tarifa de IVA que trae el XML
+ * (0%, 5%, 8%, 15%, exento, no objeto…) y la propina si la hay.
+ */
+export function totalesFactura(info: InfoFacturaTotalesXml): FilaTotal[] {
+  const impuestos = lista(info.totalConImpuestos?.totalImpuesto);
+  const ivas = impuestos.filter((i) => i.codigo === '2');
+  const otros = impuestos.filter((i) => i.codigo !== '2');
+  const etiqueta = (i: TotalImpuestoXml) =>
+    TARIFA_IVA[i.codigoPorcentaje ?? ''] ?? `IVA (${i.codigoPorcentaje})`;
+
+  const filas: FilaTotal[] = [];
+
+  if (ivas.length === 0) {
+    filas.push(['SUBTOTAL IVA 0%', monto(0), false]);
+  }
+  ivas.forEach((i) => {
+    filas.push([`SUBTOTAL ${etiqueta(i)}`, monto(i.baseImponible), false]);
+  });
+
+  filas.push(['SUBTOTAL SIN IMPUESTOS', monto(info.totalSinImpuestos), false]);
+  filas.push(['TOTAL DESCUENTO', monto(info.totalDescuento), false]);
+
+  const ivasConValor = ivas.filter(
+    (i) => !IVA_SIN_VALOR.includes(i.codigoPorcentaje ?? ''),
+  );
+  if (ivasConValor.length === 0) {
+    filas.push(['IVA', monto(0), false]);
+  }
+  ivasConValor.forEach((i) => {
+    filas.push([etiqueta(i), monto(i.valor), false]);
+  });
+  otros.forEach((i) => {
+    const nombre = i.codigo === '3' ? 'ICE' : `IMPUESTO ${i.codigo}`;
+    filas.push([nombre, monto(i.valor), false]);
+  });
+
+  if (parseFloat(String(info.propina ?? '')) > 0) {
+    filas.push(['PROPINA / SERVICIO', monto(info.propina), false]);
+  }
+
+  filas.push(['VALOR TOTAL', monto(info.importeTotal), true]);
+  return filas;
+}
