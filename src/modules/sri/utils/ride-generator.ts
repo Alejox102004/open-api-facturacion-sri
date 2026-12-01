@@ -9,6 +9,7 @@ import {
   InfoNotaCreditoXml,
   leerNotaCredito,
   NotaCreditoXml,
+  totalesFactura,
   totalesNotaCredito,
 } from './ride-nota-credito';
 
@@ -464,13 +465,15 @@ export class RideGenerator {
         [`IVA ${ivaLabel}`,              fmt(ivaValor),               false],
         [`VALOR TOTAL`,                  fmt(info.importeTotal),       true ],
       ];
-      // La nota de crédito tiene su propio resumen (subtotales por tarifa)
+      // Factura y nota de crédito: una fila por tarifa de IVA (0%, 5%, 8%, 15%…)
       const filasResumen = modificacion
         ? totalesNotaCredito(
             info as InfoNotaCreditoXml,
             detalles as DetalleNotaCreditoXml[],
           )
-        : totalRows;
+        : comp.factura
+          ? totalesFactura(info)
+          : totalRows;
 
       const LVAL_X  = TOT_X;
       const LVAL_W  = TOT_W - 55;  // label cell
