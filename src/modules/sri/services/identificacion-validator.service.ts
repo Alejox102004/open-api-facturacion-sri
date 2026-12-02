@@ -48,12 +48,12 @@ export class IdentificacionValidatorService {
       };
     }
 
-    // Validar código de provincia (01-24)
+    // Código de provincia: 01-24, o 30 (ecuatorianos registrados en el exterior)
     const provincia = parseInt(cedula.substring(0, 2), 10);
-    if (provincia < 1 || provincia > 24) {
+    if (!this.provinciaValida(provincia)) {
       return {
         valido: false,
-        error: `Código de provincia ${provincia} inválido (debe ser 01-24)`,
+        error: `Código de provincia ${provincia} inválido (debe ser 01-24 o 30)`,
       };
     }
 
@@ -107,12 +107,12 @@ export class IdentificacionValidatorService {
       };
     }
 
-    // Validar código de provincia
+    // Código de provincia: 01-24, o 30 (ecuatorianos registrados en el exterior)
     const provincia = parseInt(ruc.substring(0, 2), 10);
-    if (provincia < 1 || provincia > 24) {
+    if (!this.provinciaValida(provincia)) {
       return {
         valido: false,
-        error: `Código de provincia ${provincia} inválido (debe ser 01-24)`,
+        error: `Código de provincia ${provincia} inválido (debe ser 01-24 o 30)`,
       };
     }
 
@@ -167,31 +167,23 @@ export class IdentificacionValidatorService {
     return { valido: true };
   }
 
+  private provinciaValida(provincia: number): boolean {
+    return (provincia >= 1 && provincia <= 24) || provincia === 30;
+  }
+
   /**
-   * Valida RUC de sociedad privada usando Módulo 11
+   * Valida RUC de sociedad privada.
+   *
+   * No se exige el dígito verificador Módulo 11. Según un comunicado del SRI
+   * citado por MINTEL/Gob.EC (minka.gob.ec, gobec_forms issue #32, oct-2021),
+   * cuando el secuencial supera 6 dígitos el 10.º dígito ya no es verificador,
+   * y "no existe normativa vigente" que disponga validar el número de RUC.
+   * Hay RUC reales y activos (p. ej. series 1793...) que no cumplen Módulo 11.
    */
   private validarRucSociedadPrivada(ruc: string): {
     valido: boolean;
     error?: string;
   } {
-    const coeficientes = [4, 3, 2, 7, 6, 5, 4, 3, 2];
-    let suma = 0;
-
-    for (let i = 0; i < 9; i++) {
-      suma += parseInt(ruc.charAt(i), 10) * coeficientes[i];
-    }
-
-    const residuo = suma % 11;
-    const digitoVerificadorCalculado = residuo === 0 ? 0 : 11 - residuo;
-    const digitoVerificador = parseInt(ruc.charAt(9), 10);
-
-    if (digitoVerificadorCalculado !== digitoVerificador) {
-      return {
-        valido: false,
-        error: `RUC sociedad privada: dígito verificador incorrecto`,
-      };
-    }
-
     // Validar que termine en 001
     const establecimiento = ruc.substring(10, 13);
     if (establecimiento !== '001') {
