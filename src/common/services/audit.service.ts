@@ -119,7 +119,7 @@ export class AuditService {
     const [countResult, dataResult] = await Promise.all([
       this.db.query(`SELECT COUNT(*) FROM auditoria ${where}`, params),
       this.db.query(
-        `SELECT * FROM auditoria ${where} ORDER BY created_at DESC LIMIT $${idx++} OFFSET $${idx++}`,
+        `SELECT * FROM auditoria ${where} ORDER BY created_at DESC LIMIT $${idx} OFFSET $${idx + 1}`,
         [...params, limit, offset],
       ),
     ]);

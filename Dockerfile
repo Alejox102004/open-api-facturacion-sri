@@ -5,7 +5,7 @@
 # -----------------------------
 # Stage 1: Build
 # -----------------------------
-FROM node:22-alpine AS builder
+FROM node:26-alpine AS builder
 
 # Set working directory
 WORKDIR /app
@@ -13,8 +13,10 @@ WORKDIR /app
 # Copy package files first (for caching)
 COPY package*.json ./
 
-# Install ALL dependencies (including devDependencies for build)
-RUN npm install --legacy-peer-deps
+# Install ALL dependencies (including devDependencies for build).
+# npm ci respeta el package-lock e instala las peerDependencies (xadesjs 3 y
+# @peculiar/webcrypto 2 las usan); con --legacy-peer-deps faltarían.
+RUN npm ci
 
 # Copy source code
 COPY . .
@@ -23,12 +25,12 @@ COPY . .
 RUN npm run build
 
 # Remove devDependencies after build
-RUN npm prune --production
+RUN npm prune --omit=dev
 
 # -----------------------------
 # Stage 2: Production
 # -----------------------------
-FROM node:22-alpine AS production
+FROM node:26-alpine AS production
 
 # Set environment to production
 ENV NODE_ENV=production
