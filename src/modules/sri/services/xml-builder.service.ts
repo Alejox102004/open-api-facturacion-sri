@@ -323,9 +323,11 @@ export class XmlBuilderService {
   private buildDetalleNotaCredito(
     detalle: DetalleNotaCredito,
   ): Record<string, any> {
-    const result: Record<string, any> = {
-      codigoInterno: detalle.codigoInterno,
-    };
+    const result: Record<string, any> = {};
+
+    if (detalle.codigoInterno) {
+      result.codigoInterno = detalle.codigoInterno;
+    }
 
     if (detalle.codigoAdicional) {
       result.codigoAdicional = detalle.codigoAdicional;
@@ -660,8 +662,13 @@ export class XmlBuilderService {
   private buildDestinatario(
     dest: DestinatarioGuiaRemision,
   ): Record<string, any> {
+    // Orden del XSD guiaRemision v1.1.0: identificacionDestinatario,
+    // razonSocialDestinatario, dirDestinatario, motivoTraslado,
+    // docAduaneroUnico, codEstabDestino, ruta, codDocSustento,
+    // numDocSustento, numAutDocSustento, fechaEmisionDocSustento, detalles.
+    // No existe tipoIdentificacionDestinatario: si se envía, el SRI devuelve
+    // el comprobante por estructura.
     const result: Record<string, any> = {
-      tipoIdentificacionDestinatario: dest.tipoIdentificacionDestinatario,
       identificacionDestinatario: dest.identificacionDestinatario,
       razonSocialDestinatario: dest.razonSocialDestinatario,
       dirDestinatario: dest.dirDestinatario,
@@ -706,9 +713,11 @@ export class XmlBuilderService {
   private buildDetalleGuiaRemision(
     detalle: DetalleGuiaRemision,
   ): Record<string, any> {
-    const result: Record<string, any> = {
-      codigoInterno: detalle.codigoInterno,
-    };
+    const result: Record<string, any> = {};
+
+    if (detalle.codigoInterno) {
+      result.codigoInterno = detalle.codigoInterno;
+    }
 
     if (detalle.codigoAdicional) {
       result.codigoAdicional = detalle.codigoAdicional;

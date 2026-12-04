@@ -12,6 +12,12 @@ import {
   totalesFactura,
   totalesNotaCredito,
 } from './ride-nota-credito';
+import {
+  DestinoGuia,
+  GuiaRemisionXml,
+  InfoGuiaRemisionXml,
+  leerGuiaRemision,
+} from './ride-guia-remision';
 
 // ─── Layout constants ────────────────────────────────────────────────────────
 const M      = 30;               // left/right margin
@@ -132,6 +138,7 @@ export class RideGenerator {
     let adicional: any[] = [];
 
     let modificacion: DatosModificacion | null = null;
+    let destinosGuia: DestinoGuia[] | null = null;
 
     if (comp.factura) {
       info      = comp.factura.infoFactura         ?? {};
@@ -143,6 +150,13 @@ export class RideGenerator {
       ({ info, it, detalles, adicional, modificacion } = leerNotaCredito(
         comp.notaCredito as NotaCreditoXml,
       ));
+    } else if (comp.guiaRemision) {
+      tipo = 'GUÍA DE REMISIÓN';
+      let destinos: DestinoGuia[];
+      ({ info, it, destinos, adicional } = leerGuiaRemision(
+        comp.guiaRemision as GuiaRemisionXml,
+      ));
+      destinosGuia = destinos;
     } else {
       const rk = Object.keys(comp)[0];
       if (rk) {
@@ -351,6 +365,12 @@ export class RideGenerator {
       T(page, claveKey, M + 12, textY, 7.5, mono, CW - 80);
 
       Y -= BH + 10;
+    }
+
+    // La guía de remisión no tiene comprador, valores ni pagos: cuerpo propio.
+    if (destinosGuia) {
+      dibujarCuerpoGuia(pdfDoc, page, font, bold, Y, info, destinosGuia, adicional);
+      return Buffer.from(await pdfDoc.save());
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -562,5 +582,185 @@ export class RideGenerator {
 
     const pdfBytes = await pdfDoc.save();
     return Buffer.from(pdfBytes);
+  }
+}
+
+// ─── Guía de remisión (tipo 06) ──────────────────────────────────────────────
+
+/**
+ * Dibuja el cuerpo del RIDE de la guía: transporte, cada destinatario con sus
+ * bienes y la información adicional. Agrega páginas si no alcanza el espacio.
+ */
+function dibujarCuerpoGuia(
+  pdfDoc: PDFDocument,
+  firstPage: PDFPage,
+  font: PDFFont,
+  bold: PDFFont,
+  startY: number,
+  info: InfoGuiaRemisionXml,
+  destinos: DestinoGuia[],
+  adicional: CampoAdicionalXml[],
+): void {
+  let page = firstPage;
+  let Y = startY;
+  const LH = 13;
+
+  const asegurar = (alto: number) => {
+    if (Y - alto < M) {
+      page = pdfDoc.addPage([PAGE_W, PAGE_H]);
+      Y = PAGE_H - M;
+    }
+  };
+
+  /** Fila etiqueta: valor en dos columnas */
+  const fila = (y: number, pares: [string, string][]) => {
+    const colW = CW / pares.length;
+    pares.forEach(([label, val], i) => {
+      const x = M + 8 + i * colW;
+      const lw = Math.min(bold.widthOfTextAtSize(label, 7.5) + 4, colW * 0.55);
+      T(page, label, x, y, 7.5, bold, lw);
+      T(page, val, x + lw, y, 7.5, font, colW - lw - 12);
+    });
+  };
+
+  // § 3 Transporte
+  {
+    const BH = LH * 4 + 8;
+    asegurar(BH);
+    BOX(page, M, Y, CW, BH);
+    let y = Y - 13;
+    fila(y, [
+      ['Identificación (Transportista):', s(info.rucTransportista)],
+      ['Placa:', s(info.placa)],
+    ]);
+    y -= LH;
+    fila(y, [
+      ['Razón Social / Nombres y Apellidos:', s(info.razonSocialTransportista)],
+    ]);
+    y -= LH;
+    fila(y, [['Punto de Partida:', s(info.dirPartida)]]);
+    y -= LH;
+    fila(y, [
+      ['Fecha inicio Transporte:', s(info.fechaIniTransporte)],
+      ['Fecha fin Transporte:', s(info.fechaFinTransporte)],
+    ]);
+    Y -= BH + 10;
+  }
+
+  // § 4 Destinatarios y bienes
+  const cols = [
+    { l: 'Cantidad', w: 70, a: 'r' },
+    { l: 'Descripción', w: 285, a: 'l' },
+    { l: 'Código Principal', w: 90, a: 'l' },
+    { l: 'Código Auxiliar', w: 90, a: 'l' },
+  ];
+  const RH = 15;
+
+  destinos.forEach((d) => {
+    const filas: [string, string][][] = [];
+    filas.push([
+      [
+        'Comprobante de Venta:',
+        d.documentoSustento || 'Sin documento sustento (traslado propio)',
+      ],
+    ]);
+    if (d.documentoSustento) {
+      filas.push([
+        ['Fecha de Emisión:', d.fechaSustento],
+        ['Número de Autorización:', d.autorizacionSustento],
+      ]);
+    }
+    filas.push([['Motivo Traslado:', d.motivo]]);
+    filas.push([['Destino (Punto de llegada):', d.direccion]]);
+    filas.push([
+      ['Identificación (Destinatario):', d.identificacion],
+      ['Cód. Establecimiento Destino:', d.codEstabDestino],
+    ]);
+    filas.push([['Razón Social / Nombres y Apellidos:', d.razonSocial]]);
+    filas.push([
+      ['Documento Aduanero:', d.docAduanero],
+      ['Ruta:', d.ruta],
+    ]);
+
+    const BH = filas.length * LH + 8;
+    asegurar(BH + 18 + RH);
+    BOX(page, M, Y, CW, BH);
+    let y = Y - 13;
+    filas.forEach((f) => {
+      fila(y, f);
+      y -= LH;
+    });
+    Y -= BH;
+
+    // Encabezado de la tabla de bienes
+    const encabezado = () => {
+      const HH = 16;
+      page.drawRectangle({
+        x: M,
+        y: Y - HH,
+        width: CW,
+        height: HH,
+        color: rgb(0.95, 0.95, 0.95),
+        borderColor: BLACK,
+        borderWidth: 0.5,
+      });
+      let cx = M;
+      cols.forEach((c) => {
+        if (c.a === 'r') TR(page, c.l, cx, Y - HH + 5, c.w, 7, bold);
+        else T(page, c.l, cx + 4, Y - HH + 5, 7, bold, c.w - 8);
+        cx += c.w;
+        if (cx < M + CW) VL(page, cx, Y, HH, 0.3);
+      });
+      Y -= HH;
+    };
+    encabezado();
+
+    d.detalles.forEach((det) => {
+      if (Y - RH < M) {
+        page = pdfDoc.addPage([PAGE_W, PAGE_H]);
+        Y = PAGE_H - M;
+        encabezado();
+      }
+      BOX(page, M, Y, CW, RH);
+      let cx = M;
+      const vals = [
+        det.cantidad,
+        det.descripcion,
+        det.codigo,
+        det.codigoAdicional,
+      ];
+      cols.forEach((c, i) => {
+        if (c.a === 'r') TR(page, vals[i], cx, Y - RH + 5, c.w, 7, font);
+        else T(page, vals[i], cx + 4, Y - RH + 5, 7, font, c.w - 8);
+        cx += c.w;
+        if (cx < M + CW) VL(page, cx, Y, RH, 0.3);
+      });
+      Y -= RH;
+    });
+    Y -= 10;
+  });
+
+  // § 5 Información adicional
+  if (adicional.length > 0) {
+    const ROW_H = 13;
+    asegurar(ROW_H * 2);
+    BOX(page, M, Y, CW, ROW_H);
+    TC(page, 'INFORMACIÓN ADICIONAL', M, Y - ROW_H + 4, CW, 7, bold);
+    Y -= ROW_H;
+    adicional.forEach((a) => {
+      asegurar(ROW_H);
+      BOX(page, M, Y, CW, ROW_H);
+      T(
+        page,
+        `${s(a.$?.nombre ?? 'Dato')}:`,
+        M + 4,
+        Y - ROW_H + 4,
+        6.5,
+        bold,
+        120,
+      );
+      T(page, s(a._ ?? a), M + 128, Y - ROW_H + 4, 6.5, font, CW - 134);
+      Y -= ROW_H;
+    });
   }
 }

@@ -305,7 +305,7 @@ export interface InfoGuiaRemision {
  * Detalle de producto en la Guía de Remisión
  */
 export interface DetalleGuiaRemision {
-  codigoInterno: string;
+  codigoInterno?: string;
   codigoAdicional?: string;
   descripcion: string;
   cantidad: number;
@@ -316,7 +316,8 @@ export interface DetalleGuiaRemision {
  * Destinatario de la Guía de Remisión
  */
 export interface DestinatarioGuiaRemision {
-  tipoIdentificacionDestinatario: string;
+  /** Solo para validar y guardar: el XSD de la guía no tiene este campo. */
+  tipoIdentificacionDestinatario?: string;
   identificacionDestinatario: string;
   razonSocialDestinatario: string;
   dirDestinatario: string;

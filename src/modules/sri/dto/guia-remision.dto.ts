@@ -8,6 +8,7 @@ import {
   IsNumber,
   Min,
   IsNotEmpty,
+  MaxLength,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
@@ -22,10 +23,12 @@ import { Ambiente, TipoEmision } from '../constants';
  * Detalle de un producto en la guía de remisión
  */
 export class DetalleGuiaRemisionDto {
-  @ApiProperty({ description: 'Código interno del producto' })
+  // Opcional en el XSD de la guía (ficha técnica): máx. 25 caracteres.
+  @ApiPropertyOptional({ description: 'Código interno del producto' })
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  codigoInterno: string;
+  @MaxLength(25)
+  codigoInterno?: string;
 
   @ApiPropertyOptional({ description: 'Código adicional del producto' })
   @IsOptional()
@@ -35,6 +38,7 @@ export class DetalleGuiaRemisionDto {
   @ApiProperty({ description: 'Descripción del producto' })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(300)
   descripcion: string;
 
   @ApiProperty({ description: 'Cantidad del producto' })
@@ -57,15 +61,19 @@ export class DetalleGuiaRemisionDto {
  * Información del destinatario
  */
 export class DestinatarioDto {
-  @ApiProperty({
+  // El XSD de la guía (v1.1.0) NO tiene este campo: solo se usa para validar
+  // la identificación y se guarda en la base; no va en el XML. Si se omite,
+  // se deduce por la longitud (13 = RUC, 10 = cédula).
+  @ApiPropertyOptional({
     description:
-      'Tipo de identificación del destinatario (04=RUC, 05=Cédula, 06=Pasaporte, 07=Consumidor Final)',
+      'Tipo de identificación del destinatario (04=RUC, 05=Cédula, 06=Pasaporte). No va en el XML.',
   })
+  @IsOptional()
   @IsString()
   @Matches(/^\d{2}$/, {
     message: 'El tipo de identificación debe tener 2 dígitos',
   })
-  tipoIdentificacionDestinatario: string;
+  tipoIdentificacionDestinatario?: string;
 
   @ApiProperty({ description: 'Razón social del destinatario' })
   @IsString()
@@ -89,9 +97,10 @@ export class DestinatarioDto {
   @IsString()
   emailDestinatario?: string;
 
-  @ApiProperty({ description: 'Motivo del traslado' })
+  @ApiProperty({ description: 'Motivo del traslado (máx. 300)' })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(300)
   motivoTraslado: string;
 
   @ApiPropertyOptional({ description: 'Número de documento aduanero único' })
@@ -99,14 +108,21 @@ export class DestinatarioDto {
   @IsString()
   docAduaneroUnico?: string;
 
-  @ApiPropertyOptional({ description: 'Código del establecimiento destino' })
+  @ApiPropertyOptional({
+    description:
+      'Código del establecimiento destino (3 dígitos). En traslados entre establecimientos del mismo contribuyente es el código del establecimiento que recibe.',
+  })
   @IsOptional()
   @IsString()
+  @Matches(/^\d{3}$/, {
+    message: 'El código del establecimiento destino debe tener 3 dígitos',
+  })
   codEstabDestino?: string;
 
-  @ApiPropertyOptional({ description: 'Ruta de destino' })
+  @ApiPropertyOptional({ description: 'Ruta de destino (máx. 300)' })
   @IsOptional()
   @IsString()
+  @MaxLength(300)
   ruta?: string;
 
   @ApiPropertyOptional({ description: 'Código documento sustento' })
@@ -163,6 +179,17 @@ export class CreateGuiaRemisionDto {
   @IsEnum(TipoEmision)
   tipoEmision?: TipoEmision;
 
+  @ApiPropertyOptional({
+    description:
+      'Fecha de emisión (dd/mm/yyyy). Por omisión, hoy en Ecuador. Va en la clave de acceso; fechaIniTransporte no puede ser anterior (ficha técnica, error 82).',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{2}\/\d{2}\/\d{4}$/, {
+    message: 'La fecha debe tener el formato dd/mm/yyyy',
+  })
+  fechaEmision?: string;
+
   @ApiProperty({ description: 'Fecha de inicio de transporte (dd/mm/yyyy)' })
   @IsString()
   @Matches(/^\d{2}\/\d{2}\/\d{4}$/, {
@@ -197,9 +224,17 @@ export class CreateGuiaRemisionDto {
   @IsNotEmpty()
   dirPartida: string;
 
-  @ApiProperty({ description: 'RUC del transportista' })
+  // Identificación del transportista: RUC, cédula o pasaporte según
+  // tipoIdentificacionTransportista (máx. 13). Transporte propio: cédula del
+  // conductor o RUC del propio emisor.
+  @ApiProperty({
+    description: 'Identificación del transportista (RUC, cédula o pasaporte)',
+  })
   @IsString()
-  @Matches(/^\d{13}$/, { message: 'El RUC debe tener 13 dígitos' })
+  @Matches(/^[A-Za-z0-9]{3,13}$/, {
+    message:
+      'La identificación del transportista debe tener entre 3 y 13 caracteres alfanuméricos',
+  })
   rucTransportista: string;
 
   @ApiProperty({ description: 'Tipo de identificación del transportista' })
@@ -212,11 +247,13 @@ export class CreateGuiaRemisionDto {
   @ApiProperty({ description: 'Razón social del transportista' })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(300)
   razonSocialTransportista: string;
 
-  @ApiProperty({ description: 'Placa del vehículo' })
+  @ApiProperty({ description: 'Placa del vehículo (máx. 20)' })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(20)
   placa: string;
 
   @ApiProperty({ description: 'Destinatarios', type: [DestinatarioDto] })
@@ -234,6 +271,15 @@ export class CreateGuiaRemisionDto {
   @ValidateNested({ each: true })
   @Type(() => CampoAdicionalDto)
   infoAdicional?: CampoAdicionalDto[];
+
+  @ApiPropertyOptional({
+    description:
+      'Referencia del sistema cliente (p. ej. transferencia:15). Con la misma referencia no se emite una segunda guía mientras la anterior esté autorizada o en proceso.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  referenciaExterna?: string;
 }
 
 /**
