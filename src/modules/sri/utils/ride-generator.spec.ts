@@ -171,7 +171,10 @@ describe('RideGenerator', () => {
     expect(textos).not.toContain('FORMA DE PAGO');
   });
 
-  const facturaXml = (extra: Partial<InfoTributaria> = {}) =>
+  const facturaXml = (
+    extra: Partial<InfoTributaria> = {},
+    dirEstablecimiento?: string,
+  ) =>
     builder.buildFactura({
       infoTributaria: {
         ...infoTributaria(CLAVE_FAC, TipoComprobante.FACTURA, '000000123'),
@@ -179,6 +182,7 @@ describe('RideGenerator', () => {
       },
       infoFactura: {
         fechaEmision: '20/11/2026',
+        dirEstablecimiento,
         obligadoContabilidad: 'NO',
         tipoIdentificacionComprador: TipoIdentificacion.CEDULA,
         razonSocialComprador: 'CLIENTE PRUEBA',
@@ -256,6 +260,29 @@ describe('RideGenerator', () => {
   it('no imprime leyenda RIMPE si el emisor no es RIMPE', async () => {
     await RideGenerator.generateFromXml(autorizado(facturaXml(), CLAVE_FAC));
     expect(textos.some((t) => t.includes('RIMPE'))).toBe(false);
+  });
+
+  it('imprime la dirección de la sucursal cuando factura otro establecimiento', async () => {
+    const xml = facturaXml({ estab: '002' }, 'Av. del Maestro 45, Quito');
+    expect(xml).toContain(
+      '<dirEstablecimiento>Av. del Maestro 45, Quito</dirEstablecimiento>',
+    );
+    await RideGenerator.generateFromXml(autorizado(xml, CLAVE_FAC));
+    expect(textos).toEqual(
+      expect.arrayContaining([
+        'Dirección Matriz:',
+        'Av. Amazonas y Colón, Quito',
+        'Dirección Sucursal:',
+        'Av. del Maestro 45, Quito',
+        'No. 002-001-000000123',
+      ]),
+    );
+  });
+
+  it('no repite la dirección cuando el establecimiento es la matriz', async () => {
+    const xml = facturaXml({}, 'Av. Amazonas y Colón, Quito');
+    await RideGenerator.generateFromXml(autorizado(xml, CLAVE_FAC));
+    expect(textos).not.toContain('Dirección Sucursal:');
   });
 
   it('imprime agente de retención cuando viene en el XML', async () => {

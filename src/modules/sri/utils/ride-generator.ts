@@ -224,6 +224,14 @@ export class RideGenerator {
       T(page, 'Dirección Matriz:', M + 8, yl, 7, bold, 80);
       yl -= 10;
       T(page, it.dirMatriz, M + 8, yl, 7, font, LW - 16);
+      // Factura de una sucursal (establecimiento distinto de la matriz): el
+      // RIDE muestra la dirección del establecimiento emisor del XML.
+      const dirSucursal = s(info.dirEstablecimiento).trim();
+      if (dirSucursal && dirSucursal !== s(it.dirMatriz).trim()) {
+        yl -= 11;
+        T(page, 'Dirección Sucursal:', M + 8, yl, 7, bold, 72);
+        T(page, dirSucursal, M + 80, yl, 7, font, LW - 88);
+      }
       yl -= 15;
       T(page, 'Obligado a llevar contabilidad:', M + 8, yl, 7, bold, 120);
       T(page, info.obligadoContabilidad ?? 'NO', M + 130, yl, 7, font, 20);
