@@ -144,7 +144,7 @@ export class EmisoresController {
         if (allowedTypes.includes(file.mimetype)) {
           cb(null, true);
         } else {
-          cb(new BadRequestException('Solo se permiten imágenes JPEG o PNG') as any, false);
+          cb(new BadRequestException('Solo se permiten imágenes JPEG o PNG'), false);
         }
       },
       limits: {

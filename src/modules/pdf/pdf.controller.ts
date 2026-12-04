@@ -376,7 +376,7 @@ export class PdfController {
     FileInterceptor('pdf', {
       storage: diskStorage({
         destination: (req, file, cb) => {
-          const type = req.params.type;
+          const type = req.params.type as string;
           const validTypes = ['con_firma', 'others'];
           if (!validTypes.includes(type)) {
             return cb(new Error('Tipo inválido'), '');
@@ -395,10 +395,7 @@ export class PdfController {
         if (file.originalname.toLowerCase().endsWith('.pdf')) {
           cb(null, true);
         } else {
-          cb(
-            new BadRequestException('Solo se permiten archivos PDF') as any,
-            false,
-          );
+          cb(new BadRequestException('Solo se permiten archivos PDF'), false);
         }
       },
       limits: { fileSize: 50 * 1024 * 1024 }, // 50MB

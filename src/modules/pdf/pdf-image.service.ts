@@ -140,6 +140,7 @@ export class PdfImageService {
       this.logger.error('Error al añadir imágenes al PDF:', error);
       throw new Error(
         'No se pudieron añadir las imágenes al PDF: ' + error.message,
+        { cause: error },
       );
     }
   }

@@ -604,7 +604,7 @@ export class SriRepositoryService {
       LEFT JOIN establecimientos est ON pe.establecimiento_id = est.id
       ${whereClause}
       ORDER BY c.created_at DESC
-      LIMIT $${paramIndex++} OFFSET $${paramIndex++}`,
+      LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`,
       [...params, filters.limit, offset],
     );
 
