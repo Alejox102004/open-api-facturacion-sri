@@ -135,5 +135,8 @@
     ],
     "coverageDirectory": "../coverage",
     "testEnvironment": "node"
+  },
+  "overrides": {
+    "crypto-js": "^4.2.0"
   }
 }
