@@ -848,7 +848,6 @@ export class SriService {
       const comprobantes = resultado.data;
 
       if (comprobantes.length === 0) {
-        hasMore = false;
         break;
       }
 
@@ -908,8 +907,8 @@ export class SriService {
               (auth.estado as string) === 'NO AUTORIZADO'
             ) {
               await this.repository.updateComprobante(comp.id as string, {
-                estado: auth.estado as string,
-                estado_sri: auth.estado as string,
+                estado: auth.estado,
+                estado_sri: auth.estado,
               });
 
               accion = 'ACTUALIZADO';

@@ -10,6 +10,7 @@ import * as xmlCore from 'xml-core';
 // @xmldom/xmldom: sucesor mantenido de 'xmldom' (0.6.0, abandonado y con CVE
 // de parseo) y la misma versión que usa internamente xml-core/xadesjs.
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
+import type { Node as XmlNode } from '@xmldom/xmldom';
 import { DatabaseService } from '../../../database';
 import { EncryptionService } from '../../../common/services/encryption.service';
 import { STORAGE_PATHS } from '../../../common/utils/storage-paths';
@@ -179,7 +180,9 @@ export class XmlSignerService implements OnModuleInit {
         name: 'RSA-SHA1',
       },
       this.privateKey,
-      xmlDoc,
+      // @xmldom/xmldom 0.9 trae tipos propios, distintos de los del DOM que
+      // espera xadesjs; en tiempo de ejecución es el mismo objeto de siempre.
+      xmlDoc as unknown as Document,
       {
         x509: [this.certificate],
         references: [
@@ -204,7 +207,7 @@ export class XmlSignerService implements OnModuleInit {
       throw new Error('Error al generar el XML firmado');
     }
 
-    rootElement.appendChild(signedXmlDoc);
+    rootElement.appendChild(signedXmlDoc as unknown as XmlNode);
 
     const serializer = new XMLSerializer();
     const signedXmlString = serializer.serializeToString(xmlDoc);
@@ -420,7 +423,9 @@ export class XmlSignerService implements OnModuleInit {
         name: 'RSA-SHA1',
       },
       privateKey,
-      xmlDoc,
+      // @xmldom/xmldom 0.9 trae tipos propios, distintos de los del DOM que
+      // espera xadesjs; en tiempo de ejecución es el mismo objeto de siempre.
+      xmlDoc as unknown as Document,
       {
         x509: [certificate],
         references: [
@@ -445,7 +450,7 @@ export class XmlSignerService implements OnModuleInit {
       throw new Error('Error al generar el XML firmado');
     }
 
-    rootElement.appendChild(signedXmlDoc);
+    rootElement.appendChild(signedXmlDoc as unknown as XmlNode);
 
     const serializer = new XMLSerializer();
     const signedXmlString = serializer.serializeToString(xmlDoc);

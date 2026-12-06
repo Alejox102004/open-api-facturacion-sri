@@ -62,11 +62,7 @@ export class WebhooksService {
     this.logger.log(
       `Evento comprobante.autorizado recibido para ${payload.claveAcceso}`,
     );
-    await this.emit(
-      'comprobante.autorizado' as WebhookEvent,
-      payload,
-      payload.emisorId,
-    );
+    await this.emit('comprobante.autorizado', payload, payload.emisorId);
   }
 
   @OnEvent('comprobante.rechazado')
@@ -74,11 +70,7 @@ export class WebhooksService {
     this.logger.log(
       `Evento comprobante.rechazado recibido para ${payload.claveAcceso}`,
     );
-    await this.emit(
-      'comprobante.rechazado' as WebhookEvent,
-      payload,
-      payload.emisorId,
-    );
+    await this.emit('comprobante.rechazado', payload, payload.emisorId);
   }
 
   // =====================
