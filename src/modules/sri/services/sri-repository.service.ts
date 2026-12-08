@@ -19,6 +19,19 @@ import {
   EmisorRecord,
 } from '../interfaces/repository.interface';
 
+/** Fila mínima que necesita la sincronización con el SRI */
+export interface ComprobanteParaSincronizar {
+  id: string;
+  emisor_id: string;
+  clave_acceso: string;
+  tipo_comprobante: string;
+  fecha_emision: string;
+  secuencial: string;
+  estado: string;
+  /** created_at como texto, con microsegundos, para el cursor */
+  cursor_created_at: string;
+}
+
 @Injectable()
 export class SriRepositoryService {
   private readonly logger = new Logger(SriRepositoryService.name);
@@ -639,6 +652,54 @@ export class SriRepositoryService {
         ? parseInt(dataResult.rows[0].full_count, 10)
         : 0;
     return { data: dataResult.rows, total };
+  }
+
+  /**
+   * Lote de comprobantes para sincronizar con el SRI, del más reciente al más
+   * antiguo, con paginación por cursor (created_at, id).
+   *
+   * No se usa OFFSET porque la sincronización cambia el estado de las filas
+   * que procesa: al salir del filtro, el OFFSET se saltaba las siguientes.
+   * El cursor viaja como texto para no perder los microsegundos de
+   * created_at al pasar por Date de JavaScript.
+   */
+  async findComprobantesParaSincronizar(filters: {
+    estados: string[];
+    rucEmisor?: string;
+    despuesDe?: { createdAt: string; id: string } | null;
+    limit: number;
+  }): Promise<ComprobanteParaSincronizar[]> {
+    const conditions: string[] = [
+      'c.estado = ANY($1)',
+      'c.clave_acceso IS NOT NULL',
+    ];
+    const params: unknown[] = [filters.estados];
+
+    if (filters.rucEmisor) {
+      params.push(filters.rucEmisor);
+      conditions.push(`e.ruc = $${params.length}`);
+    }
+
+    if (filters.despuesDe) {
+      params.push(filters.despuesDe.createdAt, filters.despuesDe.id);
+      conditions.push(
+        `(COALESCE(c.created_at, '-infinity'), c.id) < ($${params.length - 1}::timestamptz, $${params.length}::uuid)`,
+      );
+    }
+
+    params.push(filters.limit);
+    const result = await this.db.query<ComprobanteParaSincronizar>(
+      `SELECT c.id, c.emisor_id, c.clave_acceso, c.tipo_comprobante,
+              c.fecha_emision, c.secuencial, c.estado,
+              COALESCE(c.created_at, '-infinity')::text AS cursor_created_at
+       FROM comprobantes c
+       LEFT JOIN emisores e ON c.emisor_id = e.id
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY COALESCE(c.created_at, '-infinity') DESC, c.id DESC
+       LIMIT $${params.length}`,
+      params,
+    );
+    return result.rows;
   }
 
   /**
