@@ -126,6 +126,25 @@ describe('FacturaService - facturas duplicadas por referencia externa', () => {
     expect(res).toMatchObject({ success: false, claveAcceso: CLAVE_A });
   });
 
+  it('una PENDIENTE que el SRI NO AUTORIZÓ se marca rechazada y permite emitir', async () => {
+    const { buscar, repository } = build(
+      [{ id: 'c1', clave_acceso: CLAVE_A, estado: 'PENDIENTE' }],
+      {
+        [CLAVE_A]: {
+          autorizaciones: {
+            autorizacion: [{ estado: 'NO AUTORIZADO', ambiente: 'PRODUCCIÓN' }],
+          },
+        },
+      },
+    );
+    await expect(buscar('venta:1')).resolves.toBeNull();
+    // Así la revisión dentro del bloqueo de la emisión tampoco la cuenta
+    expect(repository.updateComprobante).toHaveBeenCalledWith('c1', {
+      estado: 'NO AUTORIZADO',
+      estado_sri: 'NO AUTORIZADO',
+    });
+  });
+
   it('una DEVUELTA que el SRI no registra permite emitir una nueva', async () => {
     const { buscar } = build([
       { id: 'c1', clave_acceso: CLAVE_A, estado: 'DEVUELTA' },

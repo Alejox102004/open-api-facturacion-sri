@@ -19,6 +19,19 @@ import {
   EmisorRecord,
 } from '../interfaces/repository.interface';
 
+/** Fila mínima que necesita la sincronización con el SRI */
+export interface ComprobanteParaSincronizar {
+  id: string;
+  emisor_id: string;
+  clave_acceso: string;
+  tipo_comprobante: string;
+  fecha_emision: string;
+  secuencial: string;
+  estado: string;
+  /** created_at como texto, con microsegundos, para el cursor */
+  cursor_created_at: string;
+}
+
 @Injectable()
 export class SriRepositoryService {
   private readonly logger = new Logger(SriRepositoryService.name);
@@ -292,14 +305,44 @@ export class SriRepositoryService {
     emisorId: string,
     tipoComprobante: string,
     referenciaExterna: string,
+    client?: PoolClient,
   ): Promise<ComprobanteRecord[]> {
-    const result = await this.db.query(
+    const queryFn = client
+      ? client.query.bind(client)
+      : this.db.query.bind(this.db);
+    const result = await queryFn(
       `SELECT * FROM comprobantes
        WHERE emisor_id = $1 AND tipo_comprobante = $2 AND id_referencia_externa = $3
        ORDER BY created_at DESC`,
       [emisorId, tipoComprobante, referenciaExterna],
     );
     return result.rows as ComprobanteRecord[];
+  }
+
+  /**
+   * Referencias externas distintas que derivan de una, con la forma
+   * `<referencia>:<sufijo>` (p. ej. venta:123:reemision:20261207), de la más
+   * reciente a la más antigua.
+   */
+  async findReferenciasDerivadas(
+    emisorId: string,
+    tipoComprobante: string,
+    referenciaExterna: string,
+  ): Promise<string[]> {
+    // Escapa los comodines de LIKE (\ es el escape por defecto en PostgreSQL)
+    const patron = referenciaExterna.replace(/[\\%_]/g, (c) => `\\${c}`) + ':%';
+    const result = await this.db.query(
+      `SELECT id_referencia_externa, MAX(created_at) AS ultima
+       FROM comprobantes
+       WHERE emisor_id = $1 AND tipo_comprobante = $2
+         AND id_referencia_externa LIKE $3
+       GROUP BY id_referencia_externa
+       ORDER BY ultima DESC`,
+      [emisorId, tipoComprobante, patron],
+    );
+    return (result.rows as { id_referencia_externa: string }[]).map(
+      (r) => r.id_referencia_externa,
+    );
   }
 
   /**
@@ -311,13 +354,17 @@ export class SriRepositoryService {
     emisorId: string,
     ambiente: string,
     numeroDocumento: string,
+    client?: PoolClient,
   ): Promise<ComprobanteRecord | null> {
     const [establecimiento, puntoEmision, secuencial] =
       numeroDocumento.split('-');
     if (!establecimiento || !puntoEmision || !secuencial) {
       return null;
     }
-    return this.db.queryOne<ComprobanteRecord>(
+    const queryFn = client
+      ? client.query.bind(client)
+      : this.db.query.bind(this.db);
+    const result = await queryFn(
       `SELECT c.* FROM comprobantes c
        JOIN puntos_emision pe ON pe.id = c.punto_emision_id
        JOIN establecimientos e ON e.id = pe.establecimiento_id
@@ -327,6 +374,7 @@ export class SriRepositoryService {
        LIMIT 1`,
       [emisorId, ambiente, establecimiento, puntoEmision, secuencial],
     );
+    return (result.rows[0] as ComprobanteRecord) ?? null;
   }
 
   /**
@@ -338,8 +386,12 @@ export class SriRepositoryService {
     emisorId: string,
     ambiente: string,
     numeroDocumento: string,
+    client?: PoolClient,
   ): Promise<string> {
-    const row = await this.db.queryOne<{ total: string }>(
+    const queryFn = client
+      ? client.query.bind(client)
+      : this.db.query.bind(this.db);
+    const result = await queryFn(
       `SELECT COALESCE(SUM(importe_total), 0)::text AS total FROM comprobantes
        WHERE emisor_id = $1 AND tipo_comprobante = '04' AND ambiente = $2
          AND doc_modificado_numero = $3
@@ -347,7 +399,20 @@ export class SriRepositoryService {
            ('DEVUELTA', 'RECHAZADO', 'NO AUTORIZADO', 'ANULADO', 'ERROR')`,
       [emisorId, ambiente, numeroDocumento],
     );
+    const row = result.rows[0] as { total: string } | undefined;
     return row?.total ?? '0';
+  }
+
+  /**
+   * Bloqueo de PostgreSQL que dura hasta el fin de la transacción del client.
+   * Serializa las emisiones que comparten la misma clave (p. ej. la misma
+   * referencia externa o la misma factura modificada) sin bloquear tablas.
+   */
+  async bloquearEnTransaccion(
+    clave: string,
+    client: PoolClient,
+  ): Promise<void> {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [clave]);
   }
 
   async findComprobanteByClaveAcceso(
@@ -616,9 +681,57 @@ export class SriRepositoryService {
   }
 
   /**
+   * Lote de comprobantes para sincronizar con el SRI, del más reciente al más
+   * antiguo, con paginación por cursor (created_at, id).
+   *
+   * No se usa OFFSET porque la sincronización cambia el estado de las filas
+   * que procesa: al salir del filtro, el OFFSET se saltaba las siguientes.
+   * El cursor viaja como texto para no perder los microsegundos de
+   * created_at al pasar por Date de JavaScript.
+   */
+  async findComprobantesParaSincronizar(filters: {
+    estados: string[];
+    rucEmisor?: string;
+    despuesDe?: { createdAt: string; id: string } | null;
+    limit: number;
+  }): Promise<ComprobanteParaSincronizar[]> {
+    const conditions: string[] = [
+      'c.estado = ANY($1)',
+      'c.clave_acceso IS NOT NULL',
+    ];
+    const params: unknown[] = [filters.estados];
+
+    if (filters.rucEmisor) {
+      params.push(filters.rucEmisor);
+      conditions.push(`e.ruc = $${params.length}`);
+    }
+
+    if (filters.despuesDe) {
+      params.push(filters.despuesDe.createdAt, filters.despuesDe.id);
+      conditions.push(
+        `(COALESCE(c.created_at, '-infinity'), c.id) < ($${params.length - 1}::timestamptz, $${params.length}::uuid)`,
+      );
+    }
+
+    params.push(filters.limit);
+    const result = await this.db.query<ComprobanteParaSincronizar>(
+      `SELECT c.id, c.emisor_id, c.clave_acceso, c.tipo_comprobante,
+              c.fecha_emision, c.secuencial, c.estado,
+              COALESCE(c.created_at, '-infinity')::text AS cursor_created_at
+       FROM comprobantes c
+       LEFT JOIN emisores e ON c.emisor_id = e.id
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY COALESCE(c.created_at, '-infinity') DESC, c.id DESC
+       LIMIT $${params.length}`,
+      params,
+    );
+    return result.rows;
+  }
+
+  /**
    * Busca un comprobante por clave de acceso con info de XML disponible
    */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
   async findComprobanteConDetalles(claveAcceso: string): Promise<any> {
     return this.db.queryOne<any>(
       `SELECT 

@@ -1,4 +1,9 @@
-import { Injectable, Logger, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  BadRequestException,
+  ConflictException,
+} from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { PoolClient } from 'pg';
 import { Decimal } from 'decimal.js';
@@ -21,8 +26,10 @@ import {
 import { TipoComprobante, Ambiente, TipoEmision } from '../constants';
 import {
   buscarComprobantePrevio,
+  comprobanteVigente,
   TextosComprobantePrevio,
 } from '../utils/comprobante-previo';
+import { registrarResultadoSri } from '../utils/resultado-emision';
 
 const TEXTOS_FACTURA_PREVIA: TextosComprobantePrevio = {
   identificador: 'FACTURA_EXISTENTE',
@@ -50,8 +57,14 @@ export class FacturaService {
   ) {}
 
   /**
-   * Emite una factura electrónica completa: valida, genera XML, firma, envía al SRI y persiste
-   * Patrón de 3 fases — nunca bloquea el pool de DB durante la llamada SOAP al SRI
+   * Emite una factura electrónica completa: valida, genera XML, firma, persiste
+   * y envía al SRI.
+   *
+   * La factura se guarda como PENDIENTE (con su clave y el XML firmado) ANTES
+   * de enviarla. Así, si algo falla después de que el SRI la autoriza, o si
+   * llegan dos peticiones con la misma referencia a la vez, el comprobante ya
+   * existe y nunca se emite un segundo por la misma venta. La conexión de DB
+   * no queda abierta durante la llamada SOAP al SRI.
    */
   async emitirFactura(dto: CreateFacturaDto): Promise<FacturaResponseDto> {
     this.logger.log('Iniciando emisión de factura electrónica');
@@ -111,50 +124,7 @@ export class FacturaService {
         }
       }
 
-      // ─── FASE 1: Transacción corta (~5ms) — Solo reservar secuencial ───
-      let secuencial: string;
-      if (dto.secuencial) {
-        secuencial = dto.secuencial.padStart(9, '0');
-      } else {
-        if (!puntoEmisionInfo) {
-          throw new BadRequestException(
-            `No se puede generar secuencial automático: punto de emisión ${dto.emisor.establecimiento}-${dto.emisor.puntoEmision} no encontrado para emisor ${dto.emisor.ruc}`,
-          );
-        }
-        secuencial = await this.repository.executeInTransaction(
-          async (client) => {
-            return this.repository.getNextSecuencial(
-              puntoEmisionInfo.punto_emision_id,
-              TipoComprobante.FACTURA,
-              client,
-            );
-          },
-        );
-      }
-
-      // ─── FASE 2: Fuera de transacción — Firma + Envío al SRI ───
-      // Sin conexión de DB abierta. El pool queda libre para otros usuarios.
-      const claveAcceso = this.claveAccesoService.generate({
-        fechaEmision,
-        tipoComprobante: TipoComprobante.FACTURA,
-        ruc: dto.emisor.ruc,
-        ambiente,
-        establecimiento: dto.emisor.establecimiento,
-        puntoEmision: dto.emisor.puntoEmision,
-        secuencial,
-        tipoEmision,
-      });
-
-      const factura = this.buildFacturaFromDto(
-        dto,
-        claveAcceso,
-        secuencial,
-        ambiente,
-        tipoEmision,
-      );
-      const xml = this.xmlBuilderService.buildFactura(factura);
-
-      // Verificar certificado
+      // Verificar certificado antes de reservar el secuencial
       if (
         !emisor ||
         !emisor.certificado_nombre ||
@@ -166,72 +136,79 @@ export class FacturaService {
         );
       }
 
-      // Firmar XML
-      const xmlFirmado = await this.xmlSignerService.signXmlForEmisor(
-        xml,
-        dto.emisor.ruc,
-      );
-
-      // Enviar y autorizar en SRI (puede tardar 2-10 segundos — sin bloquear DB)
-      let resultado: SriOperationResult;
-      try {
-        resultado = await this.sriSoapClient.enviarYAutorizar(
-          xmlFirmado,
-          claveAcceso,
+      // Sin punto de emisión en la base no se puede guardar el comprobante, y
+      // no se envía al SRI nada que no quede guardado.
+      if (!puntoEmisionInfo) {
+        throw new BadRequestException(
+          `Punto de emisión ${dto.emisor.establecimiento}-${dto.emisor.puntoEmision} no encontrado para emisor ${dto.emisor.ruc}. ` +
+            'Regístrelo antes de emitir.',
         );
-      } catch (error) {
-        // El SRI no respondió — guardar como PENDIENTE para reintento posterior
-        if (emisor && puntoEmisionInfo) {
-          await this.repository.executeInTransaction(async (client) => {
-            await this.persistirFactura(
-              dto,
-              factura,
-              emisor.id,
-              puntoEmisionInfo.punto_emision_id,
-              claveAcceso,
-              secuencial,
-              ambiente,
-              tipoEmision,
-              xml,
-              xmlFirmado,
-              {
-                success: false,
-                claveAcceso,
-                estado: 'PENDIENTE',
-                mensajes: [
-                  {
-                    identificador: 'SRI_TIMEOUT',
-                    mensaje: (error as Error).message,
-                    tipo: 'ERROR',
-                  },
-                ],
-              },
-              client,
-            );
-          });
-          // El comprobante quedó guardado: devolver su clave para que el
-          // cliente consulte o reenvíe ESTE mismo comprobante, en vez de
-          // recibir un error y emitir otro con un secuencial nuevo.
-          return {
-            success: false,
-            claveAcceso,
-            estado: 'PENDIENTE',
-            mensajes: [
-              {
-                identificador: 'SRI_TIMEOUT',
-                mensaje: `El SRI no respondió: ${(error as Error).message}. Consulte o reenvíe esta misma clave de acceso.`,
-                tipo: 'ADVERTENCIA',
-              },
-            ],
-          };
-        }
-        throw error;
       }
 
-      // ─── FASE 3: Transacción corta (~5ms) — Solo persistir resultado ───
-      if (emisor && puntoEmisionInfo) {
-        await this.repository.executeInTransaction(async (client) => {
-          await this.persistirFactura(
+      // Carga el certificado (y lo deja en caché) fuera de la transacción:
+      // dentro de ella la firma es solo cálculo.
+      await this.xmlSignerService.loadEmisorCertificate(dto.emisor.ruc);
+
+      // ─── FASE 1: Transacción — bloquear referencia, reservar secuencial,
+      // firmar y guardar la factura como PENDIENTE ───
+      const preparada = await this.repository.executeInTransaction(
+        async (client) => {
+          if (dto.referenciaExterna) {
+            // Dos peticiones con la misma referencia se atienden de una en una
+            await this.repository.bloquearEnTransaccion(
+              `${emisor.id}:${TipoComprobante.FACTURA}:${dto.referenciaExterna}`,
+              client,
+            );
+            const previas =
+              await this.repository.findComprobantesByReferenciaExterna(
+                emisor.id,
+                TipoComprobante.FACTURA,
+                dto.referenciaExterna,
+                client,
+              );
+            if (
+              previas.some(
+                (p) => p.clave_acceso && comprobanteVigente(p.estado),
+              )
+            ) {
+              // Otra petición la emitió mientras se esperaba el bloqueo
+              return null;
+            }
+          }
+
+          const secuencial = dto.secuencial
+            ? dto.secuencial.padStart(9, '0')
+            : await this.repository.getNextSecuencial(
+                puntoEmisionInfo.punto_emision_id,
+                TipoComprobante.FACTURA,
+                client,
+              );
+
+          const claveAcceso = this.claveAccesoService.generate({
+            fechaEmision,
+            tipoComprobante: TipoComprobante.FACTURA,
+            ruc: dto.emisor.ruc,
+            ambiente,
+            establecimiento: dto.emisor.establecimiento,
+            puntoEmision: dto.emisor.puntoEmision,
+            secuencial,
+            tipoEmision,
+          });
+
+          const factura = this.buildFacturaFromDto(
+            dto,
+            claveAcceso,
+            secuencial,
+            ambiente,
+            tipoEmision,
+          );
+          const xml = this.xmlBuilderService.buildFactura(factura);
+          const xmlFirmado = await this.xmlSignerService.signXmlForEmisor(
+            xml,
+            dto.emisor.ruc,
+          );
+
+          const comprobanteId = await this.persistirFactura(
             dto,
             factura,
             emisor.id,
@@ -242,16 +219,76 @@ export class FacturaService {
             tipoEmision,
             xml,
             xmlFirmado,
-            resultado,
+            { success: false, claveAcceso, estado: 'PENDIENTE', mensajes: [] },
             client,
           );
-        });
+
+          return { comprobanteId, claveAcceso, secuencial, xmlFirmado };
+        },
+      );
+
+      if (!preparada) {
+        const previa = await this.buscarFacturaPrevia(
+          emisor.id,
+          dto.referenciaExterna!,
+        );
+        if (previa) {
+          return previa;
+        }
+        throw new ConflictException(
+          'Otra emisión con la misma referencia acaba de cambiar de estado. Reintente.',
+        );
       }
+
+      const { comprobanteId, claveAcceso, secuencial, xmlFirmado } = preparada;
+
+      // ─── FASE 2: Fuera de transacción — Envío al SRI ───
+      let resultado: SriOperationResult;
+      try {
+        resultado = await this.sriSoapClient.enviarYAutorizar(
+          xmlFirmado,
+          claveAcceso,
+        );
+      } catch (error) {
+        // El SRI no respondió. La factura ya está guardada como PENDIENTE:
+        // devolver su clave para que el cliente consulte o reenvíe ESTE mismo
+        // comprobante, en vez de recibir un error y emitir otro.
+        return {
+          success: false,
+          claveAcceso,
+          estado: 'PENDIENTE',
+          mensajes: [
+            {
+              identificador: 'SRI_TIMEOUT',
+              mensaje: `El SRI no respondió: ${(error as Error).message}. Consulte o reenvíe esta misma clave de acceso.`,
+              tipo: 'ADVERTENCIA',
+            },
+          ],
+        };
+      }
+
+      // ─── FASE 3: Guardar la respuesta del SRI ───
+      await registrarResultadoSri(
+        {
+          repository: this.repository,
+          xmlStorage: this.xmlStorage,
+          eventEmitter: this.eventEmitter,
+          logger: this.logger,
+        },
+        {
+          id: comprobanteId,
+          claveAcceso,
+          rucEmisor: dto.emisor.ruc,
+          fechaEmision,
+          tipoComprobante: TipoComprobante.FACTURA,
+        },
+        resultado,
+      );
 
       // 4. Emitir eventos para Webhooks
       if (resultado.success || resultado.estado === 'AUTORIZADO') {
         this.eventEmitter.emit('comprobante.autorizado', {
-          emisorId: emisor?.id,
+          emisorId: emisor.id,
           claveAcceso,
           tipoComprobante: TipoComprobante.FACTURA,
           secuencial,
@@ -263,7 +300,7 @@ export class FacturaService {
         resultado.estado === 'DEVUELTA'
       ) {
         this.eventEmitter.emit('comprobante.rechazado', {
-          emisorId: emisor?.id,
+          emisorId: emisor.id,
           claveAcceso,
           tipoComprobante: TipoComprobante.FACTURA,
           estado: resultado.estado,
@@ -394,175 +431,160 @@ export class FacturaService {
     xmlFirmado: string,
     resultado: SriOperationResult,
     client: PoolClient,
-  ): Promise<void> {
-    try {
-      // 1. Create main comprobante record
-      const comprobante = await this.repository.createComprobante(
-        {
-          emisor_id: emisorId,
-          punto_emision_id: puntoEmisionId,
-          tipo_comprobante: TipoComprobante.FACTURA,
-          ambiente,
-          tipo_emision: tipoEmision,
-          secuencial: secuencial,
-          clave_acceso: claveAcceso,
-          fecha_emision: dto.fechaEmision.split('/').reverse().join('-'),
-          id_referencia_externa: dto.referenciaExterna || undefined,
-          estado: resultado.success ? 'AUTORIZADO' : resultado.estado,
-          estado_sri: resultado.estado,
-          fecha_autorizacion: resultado.fechaAutorizacion,
-          numero_autorizacion: resultado.numeroAutorizacion || claveAcceso,
-          total_sin_impuestos: factura.infoFactura.totalSinImpuestos,
-          total_descuento: factura.infoFactura.totalDescuento,
-          importe_total: factura.infoFactura.importeTotal,
-          propina: factura.infoFactura.propina,
-          moneda: factura.infoFactura.moneda,
-          receptor_tipo_identificacion: dto.comprador.tipoIdentificacion,
-          receptor_identificacion: dto.comprador.identificacion,
-          receptor_razon_social: dto.comprador.razonSocial,
-          receptor_direccion: dto.comprador.direccion,
-          receptor_email: dto.comprador.email,
-          receptor_telefono: dto.comprador.telefono,
-          guia_remision: dto.guiaRemision,
-        },
+  ): Promise<string> {
+    // 1. Create main comprobante record
+    const comprobante = await this.repository.createComprobante(
+      {
+        emisor_id: emisorId,
+        punto_emision_id: puntoEmisionId,
+        tipo_comprobante: TipoComprobante.FACTURA,
+        ambiente,
+        tipo_emision: tipoEmision,
+        secuencial: secuencial,
+        clave_acceso: claveAcceso,
+        fecha_emision: dto.fechaEmision.split('/').reverse().join('-'),
+        id_referencia_externa: dto.referenciaExterna || undefined,
+        estado: resultado.success ? 'AUTORIZADO' : resultado.estado,
+        estado_sri: resultado.estado,
+        fecha_autorizacion: resultado.fechaAutorizacion,
+        numero_autorizacion: resultado.numeroAutorizacion || claveAcceso,
+        total_sin_impuestos: factura.infoFactura.totalSinImpuestos,
+        total_descuento: factura.infoFactura.totalDescuento,
+        importe_total: factura.infoFactura.importeTotal,
+        propina: factura.infoFactura.propina,
+        moneda: factura.infoFactura.moneda,
+        receptor_tipo_identificacion: dto.comprador.tipoIdentificacion,
+        receptor_identificacion: dto.comprador.identificacion,
+        receptor_razon_social: dto.comprador.razonSocial,
+        receptor_direccion: dto.comprador.direccion,
+        receptor_email: dto.comprador.email,
+        receptor_telefono: dto.comprador.telefono,
+        guia_remision: dto.guiaRemision,
+      },
+      client,
+    );
+
+    this.logger.log(`Comprobante creado con ID: ${comprobante.id}`);
+
+    // 2. Create detalles and their impuestos
+    for (let i = 0; i < factura.detalles.length; i++) {
+      const det = factura.detalles[i];
+      const detalleRecords = await this.repository.createDetalles(
+        [
+          {
+            comprobante_id: comprobante.id!,
+            codigo_principal: det.codigoPrincipal,
+            codigo_auxiliar: det.codigoAuxiliar,
+            descripcion: det.descripcion,
+            unidad_medida: det.unidadMedida,
+            cantidad: det.cantidad,
+            precio_unitario: det.precioUnitario,
+            descuento: det.descuento,
+            precio_total_sin_impuesto: det.precioTotalSinImpuesto,
+            orden: i,
+          },
+        ],
         client,
       );
 
-      this.logger.log(`Comprobante creado con ID: ${comprobante.id}`);
+      const detalleId = detalleRecords[0].id!;
 
-      // 2. Create detalles and their impuestos
-      for (let i = 0; i < factura.detalles.length; i++) {
-        const det = factura.detalles[i];
-        const detalleRecords = await this.repository.createDetalles(
-          [
-            {
-              comprobante_id: comprobante.id!,
-              codigo_principal: det.codigoPrincipal,
-              codigo_auxiliar: det.codigoAuxiliar,
-              descripcion: det.descripcion,
-              unidad_medida: det.unidadMedida,
-              cantidad: det.cantidad,
-              precio_unitario: det.precioUnitario,
-              descuento: det.descuento,
-              precio_total_sin_impuesto: det.precioTotalSinImpuesto,
-              orden: i,
-            },
-          ],
-          client,
-        );
-
-        const detalleId = detalleRecords[0].id!;
-
-        // Create impuestos for this detalle
-        if (det.impuestos && det.impuestos.length > 0) {
-          await this.repository.createImpuestos(
-            det.impuestos.map((imp) => ({
-              comprobante_detalle_id: detalleId,
-              codigo: imp.codigo,
-              codigo_porcentaje: imp.codigoPorcentaje,
-              tarifa: imp.tarifa,
-              base_imponible: imp.baseImponible,
-              valor: imp.valor,
-            })),
-            client,
-          );
-        }
-
-        // Create detalles adicionales
-        if (det.detallesAdicionales && det.detallesAdicionales.length > 0) {
-          await this.repository.createDetallesAdicionales(
-            det.detallesAdicionales.map((da) => ({
-              comprobante_detalle_id: detalleId,
-              nombre: da.nombre,
-              valor: da.valor,
-            })),
-            client,
-          );
-        }
-      }
-
-      // 3. Create totales (totalConImpuestos)
-      if (factura.infoFactura.totalConImpuestos) {
-        await this.repository.createTotales(
-          factura.infoFactura.totalConImpuestos.map((tot) => ({
-            comprobante_id: comprobante.id!,
-            codigo: tot.codigo,
-            codigo_porcentaje: tot.codigoPorcentaje,
-            descuento_adicional: tot.descuentoAdicional,
-            base_imponible: tot.baseImponible,
-            tarifa: tot.tarifa,
-            valor: tot.valor,
-            valor_devolucion_iva: tot.valorDevolucionIva,
+      // Create impuestos for this detalle
+      if (det.impuestos && det.impuestos.length > 0) {
+        await this.repository.createImpuestos(
+          det.impuestos.map((imp) => ({
+            comprobante_detalle_id: detalleId,
+            codigo: imp.codigo,
+            codigo_porcentaje: imp.codigoPorcentaje,
+            tarifa: imp.tarifa,
+            base_imponible: imp.baseImponible,
+            valor: imp.valor,
           })),
           client,
         );
       }
 
-      // 4. Create pagos
-      if (factura.infoFactura.pagos) {
-        await this.repository.createPagos(
-          factura.infoFactura.pagos.map((pago) => ({
-            comprobante_id: comprobante.id!,
-            forma_pago: pago.formaPago,
-            total: pago.total,
-            plazo: pago.plazo,
-            unidad_tiempo: pago.unidadTiempo,
+      // Create detalles adicionales
+      if (det.detallesAdicionales && det.detallesAdicionales.length > 0) {
+        await this.repository.createDetallesAdicionales(
+          det.detallesAdicionales.map((da) => ({
+            comprobante_detalle_id: detalleId,
+            nombre: da.nombre,
+            valor: da.valor,
           })),
           client,
         );
       }
-
-      // 5. Save signed XML always (needed for retry), authorized only if authorized
-      const fechaEmision = new Date(
-        parseInt(dto.fechaEmision.split('/')[2]),
-        parseInt(dto.fechaEmision.split('/')[1]) - 1,
-        parseInt(dto.fechaEmision.split('/')[0]),
-      );
-      const xmlPaths = this.xmlStorage.saveAllXmls(
-        dto.emisor.ruc,
-        claveAcceso,
-        fechaEmision,
-        undefined, // sin_firma - not needed
-        xmlFirmado, // firmado - always save for retry
-        resultado.xmlAutorizado, // autorizado - only if success
-      );
-      await this.repository.saveXml(
-        {
-          comprobante_id: comprobante.id!,
-          xml_firmado_path: xmlPaths.firmadoPath,
-          xml_autorizado_path: xmlPaths.autorizadoPath,
-        },
-        client,
-      );
-
-      // 6. Create info adicional
-      if (dto.infoAdicional && dto.infoAdicional.length > 0) {
-        await this.repository.createInfoAdicional(
-          dto.infoAdicional.map((info) => ({
-            comprobante_id: comprobante.id!,
-            nombre: info.nombre,
-            valor: info.valor,
-          })),
-          client,
-        );
-      }
-
-      this.logger.log(`Factura ${claveAcceso} persistida correctamente`);
-    } catch (error) {
-      this.logger.error(
-        `CRÍTICO: Factura ${claveAcceso} autorizada por SRI pero NO persistida: ${(error as Error).message}`,
-      );
-
-      // Emitir evento de alerta para reconciliación posterior
-      this.eventEmitter.emit('comprobante.persistencia_fallida', {
-        claveAcceso,
-        emisorRuc: dto.emisor.ruc,
-        tipoComprobante: TipoComprobante.FACTURA,
-        error: (error as Error).message,
-        timestamp: new Date(),
-      });
-      throw error;
     }
+
+    // 3. Create totales (totalConImpuestos)
+    if (factura.infoFactura.totalConImpuestos) {
+      await this.repository.createTotales(
+        factura.infoFactura.totalConImpuestos.map((tot) => ({
+          comprobante_id: comprobante.id!,
+          codigo: tot.codigo,
+          codigo_porcentaje: tot.codigoPorcentaje,
+          descuento_adicional: tot.descuentoAdicional,
+          base_imponible: tot.baseImponible,
+          tarifa: tot.tarifa,
+          valor: tot.valor,
+          valor_devolucion_iva: tot.valorDevolucionIva,
+        })),
+        client,
+      );
+    }
+
+    // 4. Create pagos
+    if (factura.infoFactura.pagos) {
+      await this.repository.createPagos(
+        factura.infoFactura.pagos.map((pago) => ({
+          comprobante_id: comprobante.id!,
+          forma_pago: pago.formaPago,
+          total: pago.total,
+          plazo: pago.plazo,
+          unidad_tiempo: pago.unidadTiempo,
+        })),
+        client,
+      );
+    }
+
+    // 5. Save signed XML always (needed for retry), authorized only if authorized
+    const fechaEmision = new Date(
+      parseInt(dto.fechaEmision.split('/')[2]),
+      parseInt(dto.fechaEmision.split('/')[1]) - 1,
+      parseInt(dto.fechaEmision.split('/')[0]),
+    );
+    const xmlPaths = this.xmlStorage.saveAllXmls(
+      dto.emisor.ruc,
+      claveAcceso,
+      fechaEmision,
+      undefined, // sin_firma - not needed
+      xmlFirmado, // firmado - always save for retry
+      resultado.xmlAutorizado, // autorizado - only if success
+    );
+    await this.repository.saveXml(
+      {
+        comprobante_id: comprobante.id!,
+        xml_firmado_path: xmlPaths.firmadoPath,
+        xml_autorizado_path: xmlPaths.autorizadoPath,
+      },
+      client,
+    );
+
+    // 6. Create info adicional
+    if (dto.infoAdicional && dto.infoAdicional.length > 0) {
+      await this.repository.createInfoAdicional(
+        dto.infoAdicional.map((info) => ({
+          comprobante_id: comprobante.id!,
+          nombre: info.nombre,
+          valor: info.valor,
+        })),
+        client,
+      );
+    }
+
+    this.logger.log(`Factura ${claveAcceso} persistida correctamente`);
+    return comprobante.id!;
   }
 
   /**
@@ -787,6 +809,7 @@ export class FacturaService {
         repository: this.repository,
         sriSoapClient: this.sriSoapClient,
         logger: this.logger,
+        xmlStorage: this.xmlStorage,
       },
       emisorId,
       TipoComprobante.FACTURA,

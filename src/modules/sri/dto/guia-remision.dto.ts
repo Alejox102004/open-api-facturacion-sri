@@ -9,6 +9,7 @@ import {
   Min,
   IsNotEmpty,
 } from 'class-validator';
+import { EsFechaValida } from './fecha-valida.validator';
 import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
@@ -168,6 +169,7 @@ export class CreateGuiaRemisionDto {
   @Matches(/^\d{2}\/\d{2}\/\d{4}$/, {
     message: 'La fecha debe tener el formato dd/mm/yyyy',
   })
+  @EsFechaValida()
   fechaIniTransporte: string;
 
   @ApiProperty({ description: 'Fecha de fin de transporte (dd/mm/yyyy)' })
@@ -175,6 +177,7 @@ export class CreateGuiaRemisionDto {
   @Matches(/^\d{2}\/\d{2}\/\d{4}$/, {
     message: 'La fecha debe tener el formato dd/mm/yyyy',
   })
+  @EsFechaValida()
   fechaFinTransporte: string;
 
   @ApiPropertyOptional({
