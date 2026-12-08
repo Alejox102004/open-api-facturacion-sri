@@ -9,6 +9,7 @@ import {
   Min,
   IsNotEmpty,
 } from 'class-validator';
+import { EsFechaValida } from './fecha-valida.validator';
 import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
@@ -61,6 +62,7 @@ export class CreateNotaDebitoDto {
   @Matches(/^\d{2}\/\d{2}\/\d{4}$/, {
     message: 'La fecha debe tener el formato dd/mm/yyyy',
   })
+  @EsFechaValida()
   fechaEmision: string;
 
   @ApiPropertyOptional({
@@ -108,6 +110,7 @@ export class CreateNotaDebitoDto {
   @Matches(/^\d{2}\/\d{2}\/\d{4}$/, {
     message: 'La fecha debe tener el formato dd/mm/yyyy',
   })
+  @EsFechaValida()
   fechaEmisionDocSustento: string;
 
   @ApiProperty({
