@@ -292,8 +292,12 @@ export class SriRepositoryService {
     emisorId: string,
     tipoComprobante: string,
     referenciaExterna: string,
+    client?: PoolClient,
   ): Promise<ComprobanteRecord[]> {
-    const result = await this.db.query(
+    const queryFn = client
+      ? client.query.bind(client)
+      : this.db.query.bind(this.db);
+    const result = await queryFn(
       `SELECT * FROM comprobantes
        WHERE emisor_id = $1 AND tipo_comprobante = $2 AND id_referencia_externa = $3
        ORDER BY created_at DESC`,
@@ -311,13 +315,17 @@ export class SriRepositoryService {
     emisorId: string,
     ambiente: string,
     numeroDocumento: string,
+    client?: PoolClient,
   ): Promise<ComprobanteRecord | null> {
     const [establecimiento, puntoEmision, secuencial] =
       numeroDocumento.split('-');
     if (!establecimiento || !puntoEmision || !secuencial) {
       return null;
     }
-    return this.db.queryOne<ComprobanteRecord>(
+    const queryFn = client
+      ? client.query.bind(client)
+      : this.db.query.bind(this.db);
+    const result = await queryFn(
       `SELECT c.* FROM comprobantes c
        JOIN puntos_emision pe ON pe.id = c.punto_emision_id
        JOIN establecimientos e ON e.id = pe.establecimiento_id
@@ -327,6 +335,7 @@ export class SriRepositoryService {
        LIMIT 1`,
       [emisorId, ambiente, establecimiento, puntoEmision, secuencial],
     );
+    return (result.rows[0] as ComprobanteRecord) ?? null;
   }
 
   /**
@@ -338,8 +347,12 @@ export class SriRepositoryService {
     emisorId: string,
     ambiente: string,
     numeroDocumento: string,
+    client?: PoolClient,
   ): Promise<string> {
-    const row = await this.db.queryOne<{ total: string }>(
+    const queryFn = client
+      ? client.query.bind(client)
+      : this.db.query.bind(this.db);
+    const result = await queryFn(
       `SELECT COALESCE(SUM(importe_total), 0)::text AS total FROM comprobantes
        WHERE emisor_id = $1 AND tipo_comprobante = '04' AND ambiente = $2
          AND doc_modificado_numero = $3
@@ -347,7 +360,20 @@ export class SriRepositoryService {
            ('DEVUELTA', 'RECHAZADO', 'NO AUTORIZADO', 'ANULADO', 'ERROR')`,
       [emisorId, ambiente, numeroDocumento],
     );
+    const row = result.rows[0] as { total: string } | undefined;
     return row?.total ?? '0';
+  }
+
+  /**
+   * Bloqueo de PostgreSQL que dura hasta el fin de la transacción del client.
+   * Serializa las emisiones que comparten la misma clave (p. ej. la misma
+   * referencia externa o la misma factura modificada) sin bloquear tablas.
+   */
+  async bloquearEnTransaccion(
+    clave: string,
+    client: PoolClient,
+  ): Promise<void> {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [clave]);
   }
 
   async findComprobanteByClaveAcceso(
@@ -618,7 +644,7 @@ export class SriRepositoryService {
   /**
    * Busca un comprobante por clave de acceso con info de XML disponible
    */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
   async findComprobanteConDetalles(claveAcceso: string): Promise<any> {
     return this.db.queryOne<any>(
       `SELECT 
