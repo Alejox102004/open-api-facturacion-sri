@@ -35,6 +35,8 @@ import {
   ApiBody,
 } from '@nestjs/swagger';
 import { PdfService } from './pdf.service';
+import { UserRole } from '../auth/dto/auth.dto';
+import { Roles } from '../auth/decorators/roles.decorator';
 import { TemplateService } from '../template/template.service';
 import {
   GeneratePdfDto,
@@ -252,7 +254,10 @@ export class PdfController {
    * GET /generate-pdf/list/:type
    * List PDFs by type
    */
+  // Los archivos están en un directorio compartido por todos los emisores
+  // (sin tenant): listar o borrar solo lo puede SUPERADMIN.
   @Get('list/:type')
+  @Roles(UserRole.SUPERADMIN)
   @ApiOperation({ summary: 'Listar PDFs por tipo' })
   @ApiParam({
     name: 'type',
@@ -434,7 +439,10 @@ export class PdfController {
    * DELETE /generate-pdf/:type/:fileName
    * Delete a PDF
    */
+  // Los archivos están en un directorio compartido por todos los emisores
+  // (sin tenant): listar o borrar solo lo puede SUPERADMIN.
   @Delete(':type/:fileName')
+  @Roles(UserRole.SUPERADMIN)
   @ApiOperation({ summary: 'Eliminar un PDF' })
   @ApiParam({
     name: 'type',

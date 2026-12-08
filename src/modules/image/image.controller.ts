@@ -21,6 +21,8 @@ import {
   ApiParam,
 } from '@nestjs/swagger';
 import { ImageService } from './image.service';
+import { UserRole } from '../auth/dto/auth.dto';
+import { Roles } from '../auth/decorators/roles.decorator';
 import { formatFileSize } from '../../common/utils/file.utils';
 import {
   STORAGE_PATHS,
@@ -105,7 +107,10 @@ export class ImageController {
    * GET /images/list
    * List all images
    */
+  // Los archivos están en un directorio compartido por todos los emisores
+  // (sin tenant): listar o borrar solo lo puede SUPERADMIN.
   @Get('list')
+  @Roles(UserRole.SUPERADMIN)
   @ApiOperation({ summary: 'Listar todas las imágenes' })
   @ApiQuery({ name: 'page', required: false, description: 'Número de página' })
   @ApiQuery({
@@ -135,7 +140,10 @@ export class ImageController {
    * DELETE /images/:fileName
    * Delete an image
    */
+  // Los archivos están en un directorio compartido por todos los emisores
+  // (sin tenant): listar o borrar solo lo puede SUPERADMIN.
   @Delete(':fileName')
+  @Roles(UserRole.SUPERADMIN)
   @ApiOperation({ summary: 'Eliminar una imagen' })
   @ApiParam({ name: 'fileName', description: 'Nombre del archivo' })
   @ApiResponse({ status: 200, description: 'Imagen eliminada' })
