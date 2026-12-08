@@ -119,7 +119,7 @@ export class AuthService {
     const accessToken = this.jwtService.sign(payload, { expiresIn: expiresInConfig as any });
     
     // Decodificar para obtener el exp exacto en segundos
-    const decodedAccess = this.jwtService.decode(accessToken) as any;
+    const decodedAccess = this.jwtService.decode<any>(accessToken);
     const expiresInSeconds = Math.max(0, decodedAccess.exp - Math.floor(Date.now() / 1000));
     const expiresAtIso = new Date(decodedAccess.exp * 1000).toISOString();
 

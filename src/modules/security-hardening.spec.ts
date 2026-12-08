@@ -79,7 +79,7 @@ describe('WebhooksService', () => {
   describe('emit', () => {
     it('limita los destinatarios al tenant del emisor o a webhooks globales', async () => {
       const { service, db } = makeService([]);
-      await service.emit('comprobante.autorizado' as any, { claveAcceso: 'x' }, 'emisor-1');
+      await service.emit('comprobante.autorizado', { claveAcceso: 'x' }, 'emisor-1');
       const [sql, params] = db.query.mock.calls[0];
       expect(sql).toContain('tenant_id IS NULL OR tenant_id = (SELECT tenant_id FROM emisores WHERE id = $2)');
       expect(params).toEqual(['comprobante.autorizado', 'emisor-1']);
@@ -87,7 +87,7 @@ describe('WebhooksService', () => {
 
     it('sin emisor solo notifica a webhooks globales', async () => {
       const { service, db } = makeService([]);
-      await service.emit('comprobante.autorizado' as any, { claveAcceso: 'x' });
+      await service.emit('comprobante.autorizado', { claveAcceso: 'x' });
       expect(db.query.mock.calls[0][0]).toContain('AND tenant_id IS NULL');
     });
   });
@@ -138,7 +138,7 @@ describe('AuthService.refreshToken', () => {
 
   it('emite tokens con el rol y tenant actuales de la BD', async () => {
     const { service, jwt } = build({ id: 'u1', email: 'a@b.c', rol: 'USER', tenant_id: 'tenant-a', activo: true });
-    const res = await service.refreshToken({ refreshToken: 'r' } as any);
+    const res = await service.refreshToken({ refreshToken: 'r' });
     expect(res.user.rol).toBe('USER');
     expect(res.user.tenantId).toBe('tenant-a');
     expect(jwt.sign.mock.calls[0][0]).toMatchObject({ rol: 'USER', tenantId: 'tenant-a', type: 'access' });
