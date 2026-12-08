@@ -30,6 +30,35 @@ import {
   EmisionEncoladaResponseDto,
 } from './dto';
 import { TIPO_COMPROBANTE_DESCRIPCIONES } from './constants';
+import {
+  buscarComprobantePrevio,
+  TextosComprobantePrevio,
+} from './utils/comprobante-previo';
+import type { ComprobantesPorReferenciaResponseDto } from './dto/comprobantes-por-referencia.dto';
+
+/** Textos para la consulta por referencia (los mensajes no se devuelven). */
+const TEXTOS_CONSULTA_REFERENCIA: TextosComprobantePrevio = {
+  identificador: 'COMPROBANTE_EXISTENTE',
+  etiqueta: 'Comprobante',
+  mensajeAutorizado: 'Ya existe un comprobante autorizado para esta referencia.',
+  mensajePendiente: (estadoLocal) =>
+    `Ya existe un comprobante en proceso (${estadoLocal}) para esta referencia.`,
+};
+
+/** Fecha en ISO 8601; si no se puede interpretar, el texto tal cual. */
+function fechaIso(valor: Date | string | null | undefined): string | null {
+  if (!valor) {
+    return null;
+  }
+  const fecha = new Date(valor);
+  return Number.isNaN(fecha.getTime()) ? String(valor) : fecha.toISOString();
+}
+
+/** Código SRI → tipo usado en los trabajos de la cola de emisión. */
+const TIPO_COLA_POR_CODIGO: Record<string, string> = {
+  '01': 'FACTURA',
+  '04': 'NOTA_CREDITO',
+};
 import type { SriAutorizacion } from './interfaces';
 
 /**
@@ -855,6 +884,104 @@ export class SriService {
       estadoLocal: estadoLocalFinal || undefined,
       sincronizado,
     };
+  }
+
+  /**
+   * Comprobantes de un emisor con una referencia externa (p. ej. venta:123).
+   *
+   * Antes de responder concilia con el SRI igual que la emisión
+   * (buscarComprobantePrevio): consulta la autorización de los que no están en
+   * estado final y guarda la autorización si el SRI ya los autorizó. Así el
+   * sistema cliente puede decidir, sin duplicar, si re-emite con otra
+   * referencia. Si el SRI no responde, el comprobante se informa como vigente.
+   */
+  async buscarPorReferencia(
+    emisorId: string,
+    ruc: string,
+    tipoComprobante: string,
+    referenciaExterna: string,
+  ): Promise<ComprobantesPorReferenciaResponseDto> {
+    const previa = await buscarComprobantePrevio(
+      {
+        repository: this.repository,
+        sriSoapClient: this.sriSoapClient,
+        logger: this.logger,
+        xmlStorage: this.xmlStorage,
+      },
+      emisorId,
+      tipoComprobante,
+      referenciaExterna,
+      TEXTOS_CONSULTA_REFERENCIA,
+    );
+
+    // Releer después de conciliar: buscarComprobantePrevio pudo cambiar estados.
+    const filas = await this.repository.findComprobantesByReferenciaExterna(
+      emisorId,
+      tipoComprobante,
+      referenciaExterna,
+    );
+
+    const enCola = await this.emisionEnCola(ruc, tipoComprobante, referenciaExterna);
+
+    return {
+      referenciaExterna,
+      tipo: tipoComprobante,
+      vigente: previa
+        ? {
+            claveAcceso: previa.claveAcceso,
+            estado: previa.estado === 'AUTORIZADO' ? 'AUTORIZADO' : 'PENDIENTE',
+            fechaAutorizacion: previa.fechaAutorizacion
+              ? String(previa.fechaAutorizacion)
+              : null,
+            numeroAutorizacion: previa.numeroAutorizacion ?? null,
+          }
+        : null,
+      enCola,
+      comprobantes: filas
+        .filter((f) => !!f.clave_acceso)
+        .map((f) => {
+          const creado = (f as { created_at?: Date | string }).created_at;
+          return {
+            claveAcceso: f.clave_acceso,
+            estado: f.estado,
+            fechaAutorizacion: fechaIso(f.fecha_autorizacion),
+            numeroAutorizacion: f.numero_autorizacion ?? null,
+            secuencial: f.secuencial,
+            createdAt: fechaIso(creado),
+          };
+        }),
+    };
+  }
+
+  /**
+   * true si en la cola de emisión asíncrona hay un trabajo (en espera, activo
+   * o por reintentar) con este emisor, tipo y referencia: todavía no tiene
+   * clave de acceso pero puede crear el comprobante en cualquier momento.
+   */
+  private async emisionEnCola(
+    ruc: string,
+    tipoComprobante: string,
+    referenciaExterna: string,
+  ): Promise<boolean> {
+    const isAsync =
+      this.configService.get<string>('SRI_EMISION_ASYNC') !== 'false';
+    if (!isAsync) {
+      return false;
+    }
+    const tipoCola = TIPO_COLA_POR_CODIGO[tipoComprobante];
+    const jobs = await this.emisionQueue.getJobs([
+      'waiting',
+      'active',
+      'delayed',
+      'prioritized',
+      'waiting-children',
+    ]);
+    return jobs.some(
+      (job) =>
+        job?.data?.tipo === tipoCola &&
+        job.data.dto?.emisor?.ruc === ruc &&
+        job.data.dto?.referenciaExterna === referenciaExterna,
+    );
   }
 
   /**

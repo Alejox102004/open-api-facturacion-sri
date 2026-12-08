@@ -57,6 +57,10 @@ import {
   PaginatedComprobantesDto,
   ComprobanteDetalladoDto,
 } from './dto/query-comprobantes.dto';
+import {
+  QueryComprobantesPorReferenciaDto,
+  ComprobantesPorReferenciaResponseDto,
+} from './dto/comprobantes-por-referencia.dto';
 
 @ApiTags('SRI - Facturación Electrónica')
 @ApiBearerAuth('JWT')
@@ -382,6 +386,31 @@ export class SriController {
     }
 
     return this.sriService.listarComprobantes(query);
+  }
+
+  // Declarada antes de comprobantes/:claveAcceso para que no la capture.
+  @Get('comprobantes/por-referencia')
+  @ApiOperation({
+    summary: 'Buscar comprobantes por referencia externa',
+    description:
+      'Comprobantes del emisor emitidos con una referencia externa (p. ej. venta:123), ' +
+      'conciliados con el SRI. "vigente" es el que todavía cuenta (AUTORIZADO o PENDIENTE); ' +
+      'null si se puede emitir otro sin duplicar.',
+  })
+  @ApiResponse({ status: 200, description: 'Comprobantes de la referencia' })
+  @ApiResponse({ status: 403, description: 'El RUC no pertenece al tenant' })
+  async comprobantesPorReferencia(
+    @Query() query: QueryComprobantesPorReferenciaDto,
+    @CurrentUser() user: JwtPayload,
+  ): Promise<ComprobantesPorReferenciaResponseDto> {
+    this.logger.log('GET /sri/comprobantes/por-referencia');
+    const emisor = await this.emisoresService.validateRucAccess(query.ruc, user);
+    return this.sriService.buscarPorReferencia(
+      emisor.id,
+      query.ruc,
+      query.tipo ?? '01',
+      query.referenciaExterna,
+    );
   }
 
   @Get('comprobantes/:claveAcceso')
