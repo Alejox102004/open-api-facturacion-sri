@@ -410,6 +410,10 @@ export class SriController {
       query.ruc,
       query.tipo ?? '01',
       query.referenciaExterna,
+      {
+        incluirDerivadas: query.incluirDerivadas === true,
+        excluirClave: query.excluirClave,
+      },
     );
   }
 

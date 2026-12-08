@@ -32,8 +32,10 @@ import {
 import { TIPO_COMPROBANTE_DESCRIPCIONES } from './constants';
 import {
   buscarComprobantePrevio,
+  RespuestaComprobantePrevio,
   TextosComprobantePrevio,
 } from './utils/comprobante-previo';
+import type { ComprobanteRecord } from './interfaces/repository.interface';
 import type { ComprobantesPorReferenciaResponseDto } from './dto/comprobantes-por-referencia.dto';
 
 /** Textos para la consulta por referencia (los mensajes no se devuelven). */
@@ -894,62 +896,119 @@ export class SriService {
    * estado final y guarda la autorización si el SRI ya los autorizó. Así el
    * sistema cliente puede decidir, sin duplicar, si re-emite con otra
    * referencia. Si el SRI no responde, el comprobante se informa como vigente.
+   *
+   * @param opciones.incluirDerivadas también las referencias
+   *   `<referencia>:<sufijo>` (p. ej. venta:123:reemision:20261207).
+   * @param opciones.excluirClave clave que el cliente ya consultó en el SRI y
+   *   abandona: no se concilia ni cuenta como vigente (sí se lista).
    */
   async buscarPorReferencia(
     emisorId: string,
     ruc: string,
     tipoComprobante: string,
     referenciaExterna: string,
+    opciones: { incluirDerivadas?: boolean; excluirClave?: string } = {},
   ): Promise<ComprobantesPorReferenciaResponseDto> {
-    const previa = await buscarComprobantePrevio(
-      {
-        repository: this.repository,
-        sriSoapClient: this.sriSoapClient,
-        logger: this.logger,
-        xmlStorage: this.xmlStorage,
+    const referencias = [referenciaExterna];
+    if (opciones.incluirDerivadas) {
+      referencias.push(
+        ...(await this.repository.findReferenciasDerivadas(
+          emisorId,
+          tipoComprobante,
+          referenciaExterna,
+        )),
+      );
+    }
+
+    const excluir = opciones.excluirClave;
+    const deps = {
+      repository: {
+        findComprobantesByReferenciaExterna: async (
+          e: string,
+          t: string,
+          r: string,
+        ) =>
+          (
+            await this.repository.findComprobantesByReferenciaExterna(e, t, r)
+          ).filter((f) => !excluir || f.clave_acceso !== excluir),
+        updateComprobante: this.repository.updateComprobante.bind(
+          this.repository,
+        ),
+        saveXml: this.repository.saveXml.bind(this.repository),
       },
-      emisorId,
-      tipoComprobante,
-      referenciaExterna,
-      TEXTOS_CONSULTA_REFERENCIA,
-    );
+      sriSoapClient: this.sriSoapClient,
+      logger: this.logger,
+      xmlStorage: this.xmlStorage,
+    };
+
+    // Vigente de cada referencia; si hubiera más de uno, manda el autorizado.
+    const vigentes: RespuestaComprobantePrevio[] = [];
+    for (const referencia of referencias) {
+      const previa = await buscarComprobantePrevio(
+        deps,
+        emisorId,
+        tipoComprobante,
+        referencia,
+        TEXTOS_CONSULTA_REFERENCIA,
+      );
+      if (previa) {
+        vigentes.push(previa);
+      }
+    }
+    const vigente =
+      vigentes.find((v) => v.estado === 'AUTORIZADO') ?? vigentes[0] ?? null;
 
     // Releer después de conciliar: buscarComprobantePrevio pudo cambiar estados.
-    const filas = await this.repository.findComprobantesByReferenciaExterna(
-      emisorId,
-      tipoComprobante,
-      referenciaExterna,
+    const filas: ComprobanteRecord[] = [];
+    for (const referencia of referencias) {
+      filas.push(
+        ...(await this.repository.findComprobantesByReferenciaExterna(
+          emisorId,
+          tipoComprobante,
+          referencia,
+        )),
+      );
+    }
+    const creadoEn = (f: ComprobanteRecord) =>
+      (f as { created_at?: Date | string }).created_at;
+    filas.sort(
+      (a, b) =>
+        new Date(creadoEn(b) ?? 0).getTime() -
+        new Date(creadoEn(a) ?? 0).getTime(),
     );
 
-    const enCola = await this.emisionEnCola(ruc, tipoComprobante, referenciaExterna);
+    const enCola = await this.emisionEnCola(
+      ruc,
+      tipoComprobante,
+      referenciaExterna,
+      !!opciones.incluirDerivadas,
+    );
 
     return {
       referenciaExterna,
       tipo: tipoComprobante,
-      vigente: previa
+      vigente: vigente
         ? {
-            claveAcceso: previa.claveAcceso,
-            estado: previa.estado === 'AUTORIZADO' ? 'AUTORIZADO' : 'PENDIENTE',
-            fechaAutorizacion: previa.fechaAutorizacion
-              ? String(previa.fechaAutorizacion)
+            claveAcceso: vigente.claveAcceso,
+            estado: vigente.estado === 'AUTORIZADO' ? 'AUTORIZADO' : 'PENDIENTE',
+            fechaAutorizacion: vigente.fechaAutorizacion
+              ? String(vigente.fechaAutorizacion)
               : null,
-            numeroAutorizacion: previa.numeroAutorizacion ?? null,
+            numeroAutorizacion: vigente.numeroAutorizacion ?? null,
           }
         : null,
       enCola,
       comprobantes: filas
         .filter((f) => !!f.clave_acceso)
-        .map((f) => {
-          const creado = (f as { created_at?: Date | string }).created_at;
-          return {
-            claveAcceso: f.clave_acceso,
-            estado: f.estado,
-            fechaAutorizacion: fechaIso(f.fecha_autorizacion),
-            numeroAutorizacion: f.numero_autorizacion ?? null,
-            secuencial: f.secuencial,
-            createdAt: fechaIso(creado),
-          };
-        }),
+        .map((f) => ({
+          claveAcceso: f.clave_acceso,
+          referenciaExterna: f.id_referencia_externa ?? referenciaExterna,
+          estado: f.estado,
+          fechaAutorizacion: fechaIso(f.fecha_autorizacion),
+          numeroAutorizacion: f.numero_autorizacion ?? null,
+          secuencial: f.secuencial,
+          createdAt: fechaIso(creadoEn(f)),
+        })),
     };
   }
 
@@ -962,6 +1021,7 @@ export class SriService {
     ruc: string,
     tipoComprobante: string,
     referenciaExterna: string,
+    incluirDerivadas: boolean,
   ): Promise<boolean> {
     const isAsync =
       this.configService.get<string>('SRI_EMISION_ASYNC') !== 'false';
@@ -980,7 +1040,10 @@ export class SriService {
       (job) =>
         job?.data?.tipo === tipoCola &&
         job.data.dto?.emisor?.ruc === ruc &&
-        job.data.dto?.referenciaExterna === referenciaExterna,
+        (job.data.dto?.referenciaExterna === referenciaExterna ||
+          (incluirDerivadas &&
+            typeof job.data.dto?.referenciaExterna === 'string' &&
+            job.data.dto.referenciaExterna.startsWith(`${referenciaExterna}:`))),
     );
   }
 

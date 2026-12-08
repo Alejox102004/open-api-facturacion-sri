@@ -1,4 +1,5 @@
 import { IsIn, IsNotEmpty, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
+import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 /** Tipos de comprobante que se emiten con referencia externa. */
@@ -27,10 +28,30 @@ export class QueryComprobantesPorReferenciaDto {
   @IsOptional()
   @IsIn(TIPOS_CON_REFERENCIA as unknown as string[])
   tipo?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'true: incluye también las referencias derivadas <referencia>:<sufijo> ' +
+      '(p. ej. venta:123:reemision:20261207)',
+    default: false,
+  })
+  @IsOptional()
+  @Transform(({ value }) => value === true || value === 'true' || value === '1')
+  incluirDerivadas?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'Clave de acceso que el cliente ya confirmó que el SRI no tiene y va a ' +
+      'abandonar: no se concilia ni cuenta como vigente (sí se lista)',
+  })
+  @IsOptional()
+  @Matches(/^\d{49}$/, { message: 'excluirClave debe tener 49 dígitos' })
+  excluirClave?: string;
 }
 
 export interface ComprobantePorReferenciaDto {
   claveAcceso: string;
+  referenciaExterna: string;
   estado: string;
   fechaAutorizacion: string | null;
   numeroAutorizacion: string | null;

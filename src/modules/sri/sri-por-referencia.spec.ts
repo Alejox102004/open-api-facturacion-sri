@@ -1,4 +1,5 @@
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, ValidationPipe } from '@nestjs/common';
+import { QueryComprobantesPorReferenciaDto } from './dto/comprobantes-por-referencia.dto';
 import { SriController } from './sri.controller';
 import { SriService } from './sri.service';
 import { EmisoresService } from '../emisores/emisores.service';
@@ -33,6 +34,8 @@ function fila(over: Record<string, any>) {
 
 function buildService(opts: {
   filas: any[];
+  derivadas?: string[];
+  respuestaPorClave?: Record<string, any>;
   respuestaSri?: any;
   sriFalla?: boolean;
   async?: boolean;
@@ -40,7 +43,10 @@ function buildService(opts: {
 }) {
   let filas = opts.filas;
   const repository = {
-    findComprobantesByReferenciaExterna: jest.fn(async () => filas),
+    findComprobantesByReferenciaExterna: jest.fn(async (_e: string, _t: string, ref: string) =>
+      filas.filter((f) => (f.id_referencia_externa ?? 'venta:5') === ref),
+    ),
+    findReferenciasDerivadas: jest.fn().mockResolvedValue(opts.derivadas ?? []),
     updateComprobante: jest.fn(async (id: string, cambios: any) => {
       filas = filas.map((f) => (f.id === id ? { ...f, ...cambios } : f));
       return {};
@@ -50,7 +56,9 @@ function buildService(opts: {
   const soap = {
     autorizarComprobante: opts.sriFalla
       ? jest.fn().mockRejectedValue(new Error('timeout'))
-      : jest.fn().mockResolvedValue(opts.respuestaSri ?? { autorizaciones: {} }),
+      : jest.fn(async (clave: string) =>
+          opts.respuestaPorClave?.[clave] ?? opts.respuestaSri ?? { autorizaciones: {} },
+        ),
   };
   const xmlStorage = { saveXml: jest.fn().mockReturnValue('/xml/a.xml') };
   const config = { get: jest.fn(() => (opts.async ? 'true' : 'false')) };
@@ -173,6 +181,104 @@ describe('SriService.buscarPorReferencia', () => {
   });
 });
 
+describe('SriService.buscarPorReferencia — re-emisiones y clave excluida', () => {
+  const REEMISION = 'venta:5:reemision:20261206';
+
+  it('incluirDerivadas: encuentra la re-emisión autorizada de otro día', async () => {
+    const { service, repository } = buildService({
+      filas: [
+        fila({ id: 'c1', clave_acceso: CLAVE_VIEJA, estado: 'NO AUTORIZADO', created_at: new Date('2026-11-23T15:00:00Z') }),
+        fila({ id: 'c2', id_referencia_externa: REEMISION }),
+      ],
+      derivadas: [REEMISION],
+      respuestaPorClave: {
+        [CLAVE]: autorizadoSri,
+        [CLAVE_VIEJA]: { autorizaciones: { autorizacion: { estado: 'NO AUTORIZADO' } } },
+      },
+    });
+    const res = await service.buscarPorReferencia('emisor-a', RUC_A, '01', 'venta:5', { incluirDerivadas: true });
+
+    expect(repository.findReferenciasDerivadas).toHaveBeenCalledWith('emisor-a', '01', 'venta:5');
+    expect(res.vigente).toEqual(expect.objectContaining({ claveAcceso: CLAVE, estado: 'AUTORIZADO' }));
+    expect(res.comprobantes.map((c) => [c.claveAcceso, c.referenciaExterna])).toEqual([
+      [CLAVE, REEMISION],
+      [CLAVE_VIEJA, 'venta:5'],
+    ]);
+  });
+
+  it('sin incluirDerivadas no mira las re-emisiones', async () => {
+    const { service, repository } = buildService({
+      filas: [fila({ id: 'c2', id_referencia_externa: REEMISION })],
+      derivadas: [REEMISION],
+    });
+    const res = await service.buscarPorReferencia('emisor-a', RUC_A, '01', 'venta:5');
+    expect(repository.findReferenciasDerivadas).not.toHaveBeenCalled();
+    expect(res.vigente).toBeNull();
+  });
+
+  it('excluirClave: la clave abandonada no cuenta y se revisan las demás', async () => {
+    const { service, soap } = buildService({
+      filas: [
+        fila({ id: 'c2', clave_acceso: CLAVE, estado: 'PENDIENTE' }),
+        fila({ id: 'c1', clave_acceso: CLAVE_VIEJA, estado: 'PENDIENTE', created_at: new Date('2026-11-23T15:00:00Z') }),
+      ],
+      respuestaSri: { autorizaciones: { autorizacion: { estado: 'EN PROCESO' } } },
+    });
+    const res = await service.buscarPorReferencia('emisor-a', RUC_A, '01', 'venta:5', { excluirClave: CLAVE });
+
+    expect(soap.autorizarComprobante).toHaveBeenCalledTimes(1);
+    expect(soap.autorizarComprobante).toHaveBeenCalledWith(CLAVE_VIEJA);
+    expect(res.vigente).toEqual(expect.objectContaining({ claveAcceso: CLAVE_VIEJA, estado: 'PENDIENTE' }));
+    expect(res.comprobantes).toHaveLength(2);
+  });
+
+  it('excluirClave sin otros comprobantes: vigente null', async () => {
+    const { service } = buildService({ filas: [fila({ estado: 'PENDIENTE' })] });
+    const res = await service.buscarPorReferencia('emisor-a', RUC_A, '01', 'venta:5', { excluirClave: CLAVE });
+    expect(res.vigente).toBeNull();
+  });
+
+  it('cola: con derivadas también cuenta una re-emisión encolada', async () => {
+    const { service } = buildService({
+      filas: [],
+      async: true,
+      jobs: [{ data: { tipo: 'FACTURA', dto: { emisor: { ruc: RUC_A }, referenciaExterna: REEMISION } } }],
+    });
+    expect((await service.buscarPorReferencia('emisor-a', RUC_A, '01', 'venta:5')).enCola).toBe(false);
+    expect((await service.buscarPorReferencia('emisor-a', RUC_A, '01', 'venta:5', { incluirDerivadas: true })).enCola).toBe(true);
+    // venta:55 no es derivada de venta:5
+    const { service: otro } = buildService({
+      filas: [],
+      async: true,
+      jobs: [{ data: { tipo: 'FACTURA', dto: { emisor: { ruc: RUC_A }, referenciaExterna: 'venta:55' } } }],
+    });
+    expect((await otro.buscarPorReferencia('emisor-a', RUC_A, '01', 'venta:5', { incluirDerivadas: true })).enCola).toBe(false);
+  });
+});
+
+describe('QueryComprobantesPorReferenciaDto', () => {
+  const pipe = new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true });
+  const meta = { type: 'query' as const, metatype: QueryComprobantesPorReferenciaDto };
+
+  it('acepta la consulta del backend y convierte incluirDerivadas', async () => {
+    const dto = await pipe.transform(
+      { ruc: RUC_A, referenciaExterna: 'venta:5', tipo: '01', incluirDerivadas: 'true', excluirClave: CLAVE },
+      meta,
+    );
+    expect(dto.incluirDerivadas).toBe(true);
+    expect(dto.excluirClave).toBe(CLAVE);
+  });
+
+  it.each([
+    [{ ruc: '123', referenciaExterna: 'venta:5' }],
+    [{ ruc: RUC_A, referenciaExterna: '' }],
+    [{ ruc: RUC_A, referenciaExterna: 'venta:5', tipo: '07' }],
+    [{ ruc: RUC_A, referenciaExterna: 'venta:5', excluirClave: 'abc' }],
+  ])('rechaza %p', async (query) => {
+    await expect(pipe.transform(query, meta)).rejects.toThrow(BadRequestException);
+  });
+});
+
 describe('SriController.comprobantesPorReferencia — aislamiento por tenant', () => {
   function buildController(emisorTenant: string | null) {
     const emisores = new EmisoresService({} as any, {} as any);
@@ -185,7 +291,10 @@ describe('SriController.comprobantesPorReferencia — aislamiento por tenant', (
   it('el tenant dueño consulta con el id de SU emisor (tipo 01 por defecto)', async () => {
     const { controller, sriService } = buildController('tenant-a');
     await controller.comprobantesPorReferencia({ ruc: RUC_A, referenciaExterna: 'venta:5' }, tenantA);
-    expect(sriService.buscarPorReferencia).toHaveBeenCalledWith('emisor-a', RUC_A, '01', 'venta:5');
+    expect(sriService.buscarPorReferencia).toHaveBeenCalledWith('emisor-a', RUC_A, '01', 'venta:5', {
+      incluirDerivadas: false,
+      excluirClave: undefined,
+    });
   });
 
   it('otro tenant recibe 403 y no se consulta nada', async () => {
@@ -201,7 +310,13 @@ describe('SriController.comprobantesPorReferencia — aislamiento por tenant', (
     await expect(
       controller.comprobantesPorReferencia({ ruc: RUC_A, referenciaExterna: 'venta:5' }, tenantA),
     ).rejects.toThrow(ForbiddenException);
-    await controller.comprobantesPorReferencia({ ruc: RUC_A, referenciaExterna: 'venta:5', tipo: '04' }, superadmin);
-    expect(sriService.buscarPorReferencia).toHaveBeenCalledWith('emisor-a', RUC_A, '04', 'venta:5');
+    await controller.comprobantesPorReferencia(
+      { ruc: RUC_A, referenciaExterna: 'venta:5', tipo: '04', incluirDerivadas: true, excluirClave: CLAVE },
+      superadmin,
+    );
+    expect(sriService.buscarPorReferencia).toHaveBeenCalledWith('emisor-a', RUC_A, '04', 'venta:5', {
+      incluirDerivadas: true,
+      excluirClave: CLAVE,
+    });
   });
 });

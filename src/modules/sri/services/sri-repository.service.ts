@@ -320,6 +320,32 @@ export class SriRepositoryService {
   }
 
   /**
+   * Referencias externas distintas que derivan de una, con la forma
+   * `<referencia>:<sufijo>` (p. ej. venta:123:reemision:20261207), de la más
+   * reciente a la más antigua.
+   */
+  async findReferenciasDerivadas(
+    emisorId: string,
+    tipoComprobante: string,
+    referenciaExterna: string,
+  ): Promise<string[]> {
+    // Escapa los comodines de LIKE (\ es el escape por defecto en PostgreSQL)
+    const patron = referenciaExterna.replace(/[\\%_]/g, (c) => `\\${c}`) + ':%';
+    const result = await this.db.query(
+      `SELECT id_referencia_externa, MAX(created_at) AS ultima
+       FROM comprobantes
+       WHERE emisor_id = $1 AND tipo_comprobante = $2
+         AND id_referencia_externa LIKE $3
+       GROUP BY id_referencia_externa
+       ORDER BY ultima DESC`,
+      [emisorId, tipoComprobante, patron],
+    );
+    return (result.rows as { id_referencia_externa: string }[]).map(
+      (r) => r.id_referencia_externa,
+    );
+  }
+
+  /**
    * Factura (tipo 01) de un emisor por su número 001-001-000000123, en el
    * ambiente indicado. Si hay varias filas con ese número, prefiere la
    * autorizada y luego la más reciente.
