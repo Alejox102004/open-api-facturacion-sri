@@ -29,6 +29,7 @@ export interface SriAutorizacionResponse {
 }
 
 export interface SriAutorizacion {
+  /** Texto tal como lo devuelve el SRI; localmente "EN PROCESO" se guarda EN_PROCESO */
   estado: 'AUTORIZADO' | 'NO AUTORIZADO' | 'EN PROCESO';
   numeroAutorizacion?: string;
   fechaAutorizacion?: string;
