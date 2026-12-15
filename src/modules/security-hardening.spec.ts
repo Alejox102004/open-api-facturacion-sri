@@ -116,7 +116,8 @@ describe('SriService.sincronizarConSri', () => {
     const service = Object.create(SriService.prototype) as SriService;
     (service as any).logger = { log: jest.fn(), warn: jest.fn(), error: jest.fn() };
     (service as any).configService = { get: (_k: string, d: unknown) => d };
-    const listar = jest.spyOn(service, 'listarComprobantes').mockResolvedValue({ data: [], meta: { total: 0, page: 1, limit: 50, totalPages: 0 } });
+    const listar = jest.fn().mockResolvedValue([]);
+    (service as any).repository = { findComprobantesParaSincronizar: listar };
 
     await service.sincronizarConSri({ rucEmisor: '1790011223001' });
 

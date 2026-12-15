@@ -9,6 +9,15 @@ import {
 } from '../interfaces';
 
 /**
+ * Estado local de un comprobante que el SRI recibió pero todavía no autoriza.
+ * El SRI lo escribe "EN PROCESO" (con espacio); aquí se guarda siempre así.
+ */
+export const ESTADO_EN_PROCESO = 'EN_PROCESO';
+
+/** Mensajes de recepción que indican que el SRI ya tiene esa clave de acceso */
+const CODIGOS_CLAVE_YA_RECIBIDA = ['43', '70'];
+
+/**
  * Cliente SOAP para comunicación con los servicios web del SRI Ecuador.
  */
 @Injectable()
@@ -85,19 +94,33 @@ export class SriSoapClient {
       maxRetries ?? this.configService.get<number>('SRI_MAX_RETRIES', 3);
     const delay =
       retryDelay ?? this.configService.get<number>('SRI_RETRY_DELAY_MS', 2000);
-      
+
     const ambiente = claveAcceso.charAt(23) as '1' | '2';
     // Paso 1: Validar comprobante (Recepción)
     const recepcion = await this.validarComprobante(xmlFirmado, ambiente);
 
+    let mensajesRecepcion: SriMensaje[] = [];
     if (recepcion.estado === 'DEVUELTA') {
       const mensajes = this.extractMensajes(recepcion);
-      return {
-        success: false,
-        claveAcceso,
-        estado: 'DEVUELTA',
-        mensajes,
-      };
+      // 43 (clave de acceso registrada) y 70 (clave de acceso en
+      // procesamiento): el SRI ya tiene ESTE comprobante, normalmente de un
+      // envío anterior. No es un rechazo: se consulta su autorización.
+      // (45, secuencial registrado, sí es un conflicto con otro comprobante.)
+      const yaRecibido = mensajes.some((m) =>
+        CODIGOS_CLAVE_YA_RECIBIDA.includes(String(m.identificador).trim()),
+      );
+      if (!yaRecibido) {
+        return {
+          success: false,
+          claveAcceso,
+          estado: 'DEVUELTA',
+          mensajes,
+        };
+      }
+      this.logger.warn(
+        `Recepción DEVUELTA con clave ya recibida (43/70): ...${claveAcceso.slice(-8)}; se consulta la autorización`,
+      );
+      mensajesRecepcion = mensajes;
     }
 
     // Paso 2: Consultar autorización con reintentos
@@ -146,11 +169,15 @@ export class SriSoapClient {
       `Comprobante EN PROCESO después de ${retries} intentos: ...${claveAcceso.slice(-8)}`,
     );
 
+    // Se guarda como EN_PROCESO (con guion bajo), el estado que esperan el
+    // reintento, la sincronización y el sistema cliente; el SRI responde
+    // "EN PROCESO" con espacio.
     return {
       success: false,
       claveAcceso,
-      estado: 'EN PROCESO',
+      estado: ESTADO_EN_PROCESO,
       mensajes: [
+        ...mensajesRecepcion,
         {
           identificador: 'TIMEOUT',
           mensaje: 'Se agotaron los reintentos de consulta de autorización',

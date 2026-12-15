@@ -62,6 +62,12 @@ describe('NotaCreditoService - emisión segura', () => {
   function build(
     opts: {
       previas?: any[];
+      /** Lo que se encuentra dentro del bloqueo (otra petición ya la emitió) */
+      previasEnBloqueo?: any[];
+      /** Lo que encuentra la nueva consulta tras perder la carrera */
+      previasDespues?: any[];
+      falloAlActualizar?: boolean;
+      sinPuntoEmision?: boolean;
       factura?: any;
       yaEmitido?: string;
       enviar?: () => Promise<any>;
@@ -75,11 +81,18 @@ describe('NotaCreditoService - emisión segura', () => {
       }),
       findPuntoEmision: jest
         .fn()
-        .mockResolvedValue({ punto_emision_id: 'pe-1' }),
+        .mockResolvedValue(
+          opts.sinPuntoEmision ? null : { punto_emision_id: 'pe-1' },
+        ),
       findComprobantesByReferenciaExterna: jest
         .fn()
-        .mockResolvedValue(opts.previas ?? []),
-      updateComprobante: jest.fn().mockResolvedValue({}),
+        .mockResolvedValueOnce(opts.previas ?? [])
+        .mockResolvedValueOnce(opts.previasEnBloqueo ?? opts.previas ?? [])
+        .mockResolvedValue(opts.previasDespues ?? opts.previas ?? []),
+      bloquearEnTransaccion: jest.fn().mockResolvedValue(undefined),
+      updateComprobante: opts.falloAlActualizar
+        ? jest.fn().mockRejectedValue(new Error('conexión perdida'))
+        : jest.fn().mockResolvedValue({}),
       findFacturaPorNumero: jest.fn().mockResolvedValue(opts.factura ?? null),
       sumarNotasCreditoPorDocModificado: jest
         .fn()
@@ -119,7 +132,9 @@ describe('NotaCreditoService - emisión segura', () => {
         firmadoPath: 'firmados/nc.xml',
         autorizadoPath: undefined,
       }),
+      saveXml: jest.fn().mockReturnValue('autorizados/nc.xml'),
     };
+    const events = { emit: jest.fn() };
     const base = {
       validarIdentificacion: jest.fn(),
       validarTipoIdentificacionCatalogo: jest.fn().mockResolvedValue(undefined),
@@ -133,15 +148,16 @@ describe('NotaCreditoService - emisión segura', () => {
         buildNotaCredito: jest.fn().mockReturnValue('<notaCredito/>'),
       } as never,
       {
+        loadEmisorCertificate: jest.fn().mockResolvedValue({}),
         signXmlForEmisor: jest.fn().mockResolvedValue('<notaCredito firmada/>'),
       } as never,
       sriSoapClient as never,
       repository as never,
       xmlStorage as never,
       base as never,
-      { emit: jest.fn() } as never,
+      events as never,
     );
-    return { service, repository, sriSoapClient, xmlStorage };
+    return { service, repository, sriSoapClient, xmlStorage, events };
   }
 
   describe('reintento con la misma referencia externa', () => {
@@ -206,7 +222,7 @@ describe('NotaCreditoService - emisión segura', () => {
     });
 
     it('sin previas emite una nueva y guarda la referencia externa', async () => {
-      const { service, repository } = build();
+      const { service, repository, sriSoapClient } = build();
 
       const res = await service.emitirNotaCredito(
         dto({ referenciaExterna: 'devolucion:55' }),
@@ -220,15 +236,97 @@ describe('NotaCreditoService - emisión segura', () => {
         TipoComprobante.NOTA_CREDITO,
         expect.anything(),
       );
+      // Se guarda PENDIENTE antes de enviar y luego se actualiza
       expect(repository.createComprobante).toHaveBeenCalledWith(
         expect.objectContaining({
           tipo_comprobante: TipoComprobante.NOTA_CREDITO,
           id_referencia_externa: 'devolucion:55',
-          estado: 'AUTORIZADO',
+          estado: 'PENDIENTE',
         }),
         expect.anything(),
       );
+      expect(
+        repository.createComprobante.mock.invocationCallOrder[0],
+      ).toBeLessThan(
+        sriSoapClient.enviarYAutorizar.mock.invocationCallOrder[0],
+      );
+      expect(repository.updateComprobante).toHaveBeenCalledWith(
+        'nc-1',
+        expect.objectContaining({
+          estado: 'AUTORIZADO',
+          numero_autorizacion: CLAVE_NUEVA,
+        }),
+      );
+      expect(repository.saveXml).toHaveBeenCalledWith({
+        comprobante_id: 'nc-1',
+        xml_autorizado_path: 'autorizados/nc.xml',
+      });
+      expect(repository.bloquearEnTransaccion).toHaveBeenCalledWith(
+        `emisor-1:${TipoComprobante.NOTA_CREDITO}:devolucion:55`,
+        expect.anything(),
+      );
     });
+
+    it('si otra petición la emitió mientras esperaba el bloqueo, devuelve la clave de esa', async () => {
+      const previaPendiente = {
+        id: 'nc-0',
+        clave_acceso: CLAVE_PREVIA,
+        estado: 'PENDIENTE',
+      };
+      const { service, repository, sriSoapClient } = build({
+        previas: [],
+        previasEnBloqueo: [previaPendiente],
+        previasDespues: [previaPendiente],
+      });
+
+      const res = await service.emitirNotaCredito(
+        dto({ referenciaExterna: 'devolucion:55' }),
+      );
+
+      expect(res).toMatchObject({
+        success: false,
+        claveAcceso: CLAVE_PREVIA,
+        estado: 'PENDIENTE',
+      });
+      expect(repository.getNextSecuencial).not.toHaveBeenCalled();
+      expect(repository.createComprobante).not.toHaveBeenCalled();
+      expect(sriSoapClient.enviarYAutorizar).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('falla al guardar la respuesta del SRI', () => {
+    it('la nota ya estaba guardada con su clave: no se pierde ni se lanza error', async () => {
+      const { service, repository, events } = build({
+        falloAlActualizar: true,
+      });
+
+      const res = await service.emitirNotaCredito(
+        dto({ referenciaExterna: 'devolucion:57' }),
+      );
+
+      expect(res).toMatchObject({ success: true, claveAcceso: CLAVE_NUEVA });
+      expect(repository.createComprobante).toHaveBeenCalledWith(
+        expect.objectContaining({
+          clave_acceso: CLAVE_NUEVA,
+          estado: 'PENDIENTE',
+          id_referencia_externa: 'devolucion:57',
+        }),
+        expect.anything(),
+      );
+      expect(events.emit).toHaveBeenCalledWith(
+        'comprobante.persistencia_fallida',
+        expect.objectContaining({ claveAcceso: CLAVE_NUEVA }),
+      );
+    });
+  });
+
+  it('sin punto de emisión en la base no envía nada al SRI', async () => {
+    const { service, sriSoapClient } = build({ sinPuntoEmision: true });
+
+    await expect(
+      service.emitirNotaCredito(dto({ secuencial: '15' })),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(sriSoapClient.enviarYAutorizar).not.toHaveBeenCalled();
   });
 
   describe('el SRI no responde', () => {
@@ -285,10 +383,22 @@ describe('NotaCreditoService - emisión segura', () => {
       const promesa = service.emitirNotaCredito(dto());
       await expect(promesa).rejects.toBeInstanceOf(BadRequestException);
       await expect(promesa).rejects.toThrow(/saldo disponible \$10\.00/);
+      // Dentro de la transacción, con la factura modificada bloqueada
+      expect(repository.bloquearEnTransaccion).toHaveBeenCalledWith(
+        `emisor-1:${TipoComprobante.NOTA_CREDITO}:doc:2:01:001-001-000000123`,
+        expect.anything(),
+      );
       expect(repository.findFacturaPorNumero).toHaveBeenCalledWith(
         'emisor-1',
         '2',
         '001-001-000000123',
+        expect.anything(),
+      );
+      expect(repository.sumarNotasCreditoPorDocModificado).toHaveBeenCalledWith(
+        'emisor-1',
+        '2',
+        '001-001-000000123',
+        expect.anything(),
       );
       expect(repository.getNextSecuencial).not.toHaveBeenCalled();
     });

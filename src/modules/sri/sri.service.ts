@@ -30,6 +30,72 @@ import {
   EmisionEncoladaResponseDto,
 } from './dto';
 import { TIPO_COMPROBANTE_DESCRIPCIONES } from './constants';
+import {
+  buscarComprobantePrevio,
+  RespuestaComprobantePrevio,
+  TextosComprobantePrevio,
+} from './utils/comprobante-previo';
+import type { ComprobanteRecord } from './interfaces/repository.interface';
+import type { ComprobantesPorReferenciaResponseDto } from './dto/comprobantes-por-referencia.dto';
+
+/** Textos para la consulta por referencia (los mensajes no se devuelven). */
+const TEXTOS_CONSULTA_REFERENCIA: TextosComprobantePrevio = {
+  identificador: 'COMPROBANTE_EXISTENTE',
+  etiqueta: 'Comprobante',
+  mensajeAutorizado: 'Ya existe un comprobante autorizado para esta referencia.',
+  mensajePendiente: (estadoLocal) =>
+    `Ya existe un comprobante en proceso (${estadoLocal}) para esta referencia.`,
+};
+
+/** Fecha en ISO 8601; si no se puede interpretar, el texto tal cual. */
+function fechaIso(valor: Date | string | null | undefined): string | null {
+  if (!valor) {
+    return null;
+  }
+  const fecha = new Date(valor);
+  return Number.isNaN(fecha.getTime()) ? String(valor) : fecha.toISOString();
+}
+
+/** Código SRI → tipo usado en los trabajos de la cola de emisión. */
+const TIPO_COLA_POR_CODIGO: Record<string, string> = {
+  '01': 'FACTURA',
+  '04': 'NOTA_CREDITO',
+};
+import type { SriAutorizacion } from './interfaces';
+
+/**
+ * Estados que se pueden anular aunque el SRI no responda: el SRI ya los
+ * rechazó. Los PENDIENTE/EN_PROCESO necesitan confirmar en el SRI que no se
+ * autorizaron.
+ */
+const ESTADOS_ANULABLES_SIN_SRI = [
+  'DEVUELTA',
+  'RECHAZADO',
+  'NO AUTORIZADO',
+  'ERROR',
+];
+
+/**
+ * Fecha y hora en Ecuador (dd/mm/aaaa hh:mm:ss), sin depender de la zona
+ * horaria del servidor.
+ */
+export function formatearFechaEcuador(fecha: Date): string {
+  const partes = Object.fromEntries(
+    new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'America/Guayaquil',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    })
+      .formatToParts(fecha)
+      .map((p) => [p.type, p.value]),
+  );
+  return `${partes.day}/${partes.month}/${partes.year} ${partes.hour}:${partes.minute}:${partes.second}`;
+}
 
 @Injectable()
 export class SriService {
@@ -424,13 +490,7 @@ export class SriService {
           try {
             const dateObj = new Date(comprobante.fecha_autorizacion);
             if (!isNaN(dateObj.getTime())) {
-              const day = String(dateObj.getDate()).padStart(2, '0');
-              const month = String(dateObj.getMonth() + 1).padStart(2, '0');
-              const year = dateObj.getFullYear();
-              const hours = String(dateObj.getHours()).padStart(2, '0');
-              const minutes = String(dateObj.getMinutes()).padStart(2, '0');
-              const seconds = String(dateObj.getSeconds()).padStart(2, '0');
-              fechaAutStr = `${day}/${month}/${year} ${hours}:${minutes}:${seconds}`;
+              fechaAutStr = formatearFechaEcuador(dateObj);
             } else {
               fechaAutStr = String(comprobante.fecha_autorizacion);
             }
@@ -484,6 +544,51 @@ export class SriService {
       throw new BadRequestException('El comprobante ya está ANULADO');
     }
 
+    // Antes de anular, confirmar en el SRI que no lo autorizó ni lo está
+    // procesando: un PENDIENTE local puede estar ya autorizado allá.
+    let authSri: SriAutorizacion | undefined;
+    try {
+      const respuesta =
+        await this.sriSoapClient.autorizarComprobante(claveAcceso);
+      const autorizaciones = respuesta?.autorizaciones?.autorizacion;
+      authSri = Array.isArray(autorizaciones)
+        ? autorizaciones[0]
+        : autorizaciones;
+    } catch (error) {
+      // Sin respuesta del SRI solo se anula lo que el SRI ya rechazó
+      if (!ESTADOS_ANULABLES_SIN_SRI.includes(estadoActual)) {
+        throw new BadRequestException(
+          `No se pudo consultar el comprobante en el SRI (${(error as Error).message}). ` +
+            'No se anula sin confirmar que el SRI no lo autorizó; intente más tarde.',
+        );
+      }
+    }
+
+    if (authSri?.estado === 'AUTORIZADO') {
+      await this.guardarAutorizacionDesdeSri(
+        {
+          id: comprobante.id as string,
+          claveAcceso,
+          fechaEmision: comprobante.fecha_emision,
+          emisorId: comprobante.emisor_id,
+          tipoComprobante: comprobante.tipo_comprobante,
+          secuencial: comprobante.secuencial,
+        },
+        authSri,
+      );
+      throw new BadRequestException(
+        'El SRI ya AUTORIZÓ este comprobante (se actualizó su estado local); no se puede anular. ' +
+          'Para anularlo debe emitir una Nota de Crédito.',
+      );
+    }
+
+    if (authSri && authSri.estado !== 'NO AUTORIZADO') {
+      throw new BadRequestException(
+        `El SRI todavía está procesando este comprobante (${authSri.estado || 'EN PROCESO'}); no se puede anular. ` +
+          'Verifique su estado en unos minutos.',
+      );
+    }
+
     // Actualizar estado a ANULADO
     await this.repository.updateComprobante(comprobante.id as string, {
       estado: 'ANULADO',
@@ -527,6 +632,7 @@ export class SriService {
       'RECHAZADO',
       'PENDIENTE',
       'EN_PROCESO',
+      'EN PROCESO', // filas antiguas, guardadas con el texto del SRI
     ];
     if (!estadosReintentables.includes(estadoActual)) {
       throw new BadRequestException(
@@ -783,6 +889,165 @@ export class SriService {
   }
 
   /**
+   * Comprobantes de un emisor con una referencia externa (p. ej. venta:123).
+   *
+   * Antes de responder concilia con el SRI igual que la emisión
+   * (buscarComprobantePrevio): consulta la autorización de los que no están en
+   * estado final y guarda la autorización si el SRI ya los autorizó. Así el
+   * sistema cliente puede decidir, sin duplicar, si re-emite con otra
+   * referencia. Si el SRI no responde, el comprobante se informa como vigente.
+   *
+   * @param opciones.incluirDerivadas también las referencias
+   *   `<referencia>:<sufijo>` (p. ej. venta:123:reemision:20261207).
+   * @param opciones.excluirClave clave que el cliente ya consultó en el SRI y
+   *   abandona: no se concilia ni cuenta como vigente (sí se lista).
+   */
+  async buscarPorReferencia(
+    emisorId: string,
+    ruc: string,
+    tipoComprobante: string,
+    referenciaExterna: string,
+    opciones: { incluirDerivadas?: boolean; excluirClave?: string } = {},
+  ): Promise<ComprobantesPorReferenciaResponseDto> {
+    const referencias = [referenciaExterna];
+    if (opciones.incluirDerivadas) {
+      referencias.push(
+        ...(await this.repository.findReferenciasDerivadas(
+          emisorId,
+          tipoComprobante,
+          referenciaExterna,
+        )),
+      );
+    }
+
+    const excluir = opciones.excluirClave;
+    const deps = {
+      repository: {
+        findComprobantesByReferenciaExterna: async (
+          e: string,
+          t: string,
+          r: string,
+        ) =>
+          (
+            await this.repository.findComprobantesByReferenciaExterna(e, t, r)
+          ).filter((f) => !excluir || f.clave_acceso !== excluir),
+        updateComprobante: this.repository.updateComprobante.bind(
+          this.repository,
+        ),
+        saveXml: this.repository.saveXml.bind(this.repository),
+      },
+      sriSoapClient: this.sriSoapClient,
+      logger: this.logger,
+      xmlStorage: this.xmlStorage,
+    };
+
+    // Vigente de cada referencia; si hubiera más de uno, manda el autorizado.
+    const vigentes: RespuestaComprobantePrevio[] = [];
+    for (const referencia of referencias) {
+      const previa = await buscarComprobantePrevio(
+        deps,
+        emisorId,
+        tipoComprobante,
+        referencia,
+        TEXTOS_CONSULTA_REFERENCIA,
+      );
+      if (previa) {
+        vigentes.push(previa);
+      }
+    }
+    const vigente =
+      vigentes.find((v) => v.estado === 'AUTORIZADO') ?? vigentes[0] ?? null;
+
+    // Releer después de conciliar: buscarComprobantePrevio pudo cambiar estados.
+    const filas: ComprobanteRecord[] = [];
+    for (const referencia of referencias) {
+      filas.push(
+        ...(await this.repository.findComprobantesByReferenciaExterna(
+          emisorId,
+          tipoComprobante,
+          referencia,
+        )),
+      );
+    }
+    const creadoEn = (f: ComprobanteRecord) =>
+      (f as { created_at?: Date | string }).created_at;
+    filas.sort(
+      (a, b) =>
+        new Date(creadoEn(b) ?? 0).getTime() -
+        new Date(creadoEn(a) ?? 0).getTime(),
+    );
+
+    const enCola = await this.emisionEnCola(
+      ruc,
+      tipoComprobante,
+      referenciaExterna,
+      !!opciones.incluirDerivadas,
+    );
+
+    return {
+      referenciaExterna,
+      tipo: tipoComprobante,
+      vigente: vigente
+        ? {
+            claveAcceso: vigente.claveAcceso,
+            estado: vigente.estado === 'AUTORIZADO' ? 'AUTORIZADO' : 'PENDIENTE',
+            fechaAutorizacion: vigente.fechaAutorizacion
+              ? String(vigente.fechaAutorizacion)
+              : null,
+            numeroAutorizacion: vigente.numeroAutorizacion ?? null,
+          }
+        : null,
+      enCola,
+      comprobantes: filas
+        .filter((f) => !!f.clave_acceso)
+        .map((f) => ({
+          claveAcceso: f.clave_acceso,
+          referenciaExterna: f.id_referencia_externa ?? referenciaExterna,
+          estado: f.estado,
+          fechaAutorizacion: fechaIso(f.fecha_autorizacion),
+          numeroAutorizacion: f.numero_autorizacion ?? null,
+          secuencial: f.secuencial,
+          createdAt: fechaIso(creadoEn(f)),
+        })),
+    };
+  }
+
+  /**
+   * true si en la cola de emisión asíncrona hay un trabajo (en espera, activo
+   * o por reintentar) con este emisor, tipo y referencia: todavía no tiene
+   * clave de acceso pero puede crear el comprobante en cualquier momento.
+   */
+  private async emisionEnCola(
+    ruc: string,
+    tipoComprobante: string,
+    referenciaExterna: string,
+    incluirDerivadas: boolean,
+  ): Promise<boolean> {
+    const isAsync =
+      this.configService.get<string>('SRI_EMISION_ASYNC') !== 'false';
+    if (!isAsync) {
+      return false;
+    }
+    const tipoCola = TIPO_COLA_POR_CODIGO[tipoComprobante];
+    const jobs = await this.emisionQueue.getJobs([
+      'waiting',
+      'active',
+      'delayed',
+      'prioritized',
+      'waiting-children',
+    ]);
+    return jobs.some(
+      (job) =>
+        job?.data?.tipo === tipoCola &&
+        job.data.dto?.emisor?.ruc === ruc &&
+        (job.data.dto?.referenciaExterna === referenciaExterna ||
+          (incluirDerivadas &&
+            typeof job.data.dto?.referenciaExterna === 'string' &&
+            job.data.dto.referenciaExterna.startsWith(`${referenciaExterna}:`))),
+    );
+  }
+
+  /**
    * Sincroniza comprobantes pendientes con el SRI
    * Flujo inteligente:
    * 1. Consulta SRI primero (evita duplicados)
@@ -806,7 +1071,13 @@ export class SriService {
       accion: string;
     }>;
   }> {
-    const estados = options.estados || ['PENDIENTE', 'EN_PROCESO', 'DEVUELTA'];
+    const estados = [
+      ...(options.estados || ['PENDIENTE', 'EN_PROCESO', 'DEVUELTA']),
+    ];
+    // Filas antiguas guardaron "EN PROCESO" (texto del SRI) en vez de EN_PROCESO
+    if (estados.includes('EN_PROCESO') && !estados.includes('EN PROCESO')) {
+      estados.push('EN PROCESO');
+    }
     const reintentar = options.reintentar || false;
     const limiteGlobal = Math.min(
       options.limite || 200,
@@ -828,24 +1099,33 @@ export class SriService {
     let reintentados = 0;
     let errores = 0;
     let totalProcesados = 0;
-    let offset = 0;
+    let cursor: { createdAt: string; id: string } | null = null;
     let hasMore = true;
 
     while (hasMore && totalProcesados < limiteGlobal) {
       const batchLimit = Math.min(BATCH_SIZE, limiteGlobal - totalProcesados);
 
-      // Obtener lote de comprobantes pendientes
+      // Obtener lote de comprobantes pendientes, por cursor (no OFFSET): al
+      // actualizar una fila sale del filtro de estados y el OFFSET se
+      // saltaba las siguientes.
       // Limitar al emisor solicitado: sin este filtro un tenant sincronizaba
       // (y veía las claves de acceso de) los comprobantes de todos los demás.
-      const resultado = await this.listarComprobantes({
+      const filas = await this.repository.findComprobantesParaSincronizar({
         estados,
         limit: batchLimit,
-        offset,
+        despuesDe: cursor,
         ...(options.rucEmisor ? { rucEmisor: options.rucEmisor } : {}),
       });
 
-      // El WHERE ya filtra por estados en la query SQL, no necesitamos .filter() redundante
-      const comprobantes = resultado.data;
+      const comprobantes = filas.map((c) => ({
+        id: c.id,
+        emisorId: c.emisor_id,
+        claveAcceso: c.clave_acceso,
+        tipoComprobante: c.tipo_comprobante,
+        fechaEmision: c.fecha_emision,
+        secuencial: c.secuencial,
+        estado: c.estado,
+      }));
 
       if (comprobantes.length === 0) {
         break;
@@ -854,9 +1134,14 @@ export class SriService {
       if (comprobantes.length < batchLimit) {
         hasMore = false;
       }
+      const ultima = filas[filas.length - 1];
+      cursor = { createdAt: ultima.cursor_created_at, id: ultima.id };
 
       // Rate limiting configurable para evitar baneos de IP del SRI
-      const delayMs = this.configService.get<number>('SRI_REQUEST_DELAY_MS', 150);
+      const delayMs = this.configService.get<number>(
+        'SRI_REQUEST_DELAY_MS',
+        150,
+      );
       let syncProcessed = 0;
 
       for (const comp of comprobantes) {
@@ -886,7 +1171,7 @@ export class SriService {
             if (auth.estado === 'AUTORIZADO') {
               await this.guardarAutorizacionDesdeSri(
                 {
-                  id: comp.id as string,
+                  id: comp.id,
                   claveAcceso: comp.claveAcceso,
                   fechaEmision: comp.fechaEmision,
                   emisorId: comp.emisorId,
@@ -906,7 +1191,7 @@ export class SriService {
               (auth.estado as string) === 'DEVUELTA' ||
               (auth.estado as string) === 'NO AUTORIZADO'
             ) {
-              await this.repository.updateComprobante(comp.id as string, {
+              await this.repository.updateComprobante(comp.id, {
                 estado: auth.estado,
                 estado_sri: auth.estado,
               });
@@ -978,7 +1263,6 @@ export class SriService {
       }
 
       totalProcesados += comprobantes.length;
-      offset += batchLimit;
     }
 
     this.logger.log(

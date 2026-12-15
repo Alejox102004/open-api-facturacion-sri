@@ -10,6 +10,7 @@ import {
   IsNotEmpty,
   IsIn,
 } from 'class-validator';
+import { EsFechaValida } from './fecha-valida.validator';
 import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { EmisorDto, CampoAdicionalDto } from './common.dto';
@@ -97,6 +98,7 @@ export class ImpuestoRetenidoDto {
   @Matches(/^\d{2}\/\d{2}\/\d{4}$/, {
     message: 'La fecha debe tener el formato dd/mm/yyyy',
   })
+  @EsFechaValida()
   fechaEmisionDocSustento: string;
 
   @ApiProperty({ description: 'Total sin impuestos del documento sustento' })
@@ -213,6 +215,7 @@ export class CreateRetencionDto {
   @Matches(/^\d{2}\/\d{2}\/\d{4}$/, {
     message: 'La fecha debe tener el formato dd/mm/yyyy',
   })
+  @EsFechaValida()
   fechaEmision: string;
 
   @ApiPropertyOptional({
