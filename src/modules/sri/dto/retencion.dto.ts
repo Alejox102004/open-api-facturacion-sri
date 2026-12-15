@@ -9,6 +9,8 @@ import {
   Min,
   IsNotEmpty,
   IsIn,
+  ArrayMinSize,
+  MaxLength,
 } from 'class-validator';
 import { EsFechaValida } from './fecha-valida.validator';
 import { Type } from 'class-transformer';
@@ -52,7 +54,9 @@ export class ImpuestoDocSustentoDto {
 export class ImpuestoRetenidoDto {
   @ApiProperty({ description: 'Código del impuesto (1=Renta, 2=IVA, 6=ISD)' })
   @IsString()
-  @IsNotEmpty()
+  @IsIn(['1', '2', '6'], {
+    message: 'codigo debe ser 1 (renta), 2 (IVA) o 6 (ISD)',
+  })
   codigo: string;
 
   @ApiProperty({ description: 'Código de retención según catálogo SRI' })
@@ -120,14 +124,37 @@ export class ImpuestoRetenidoDto {
   @IsIn(['01', '02'])
   pagoLocExt?: '01' | '02';
 
+  @ApiProperty({
+    description:
+      'Código de sustento tributario (tabla 5 del catálogo del ATS, ej: 01=Crédito tributario, ' +
+      '06=Inventario con crédito tributario). No es el tipo de documento (codDocSustento).',
+  })
+  @IsString()
+  @Matches(/^\d{2}$/, { message: 'codSustento debe tener 2 dígitos' })
+  codSustento: string;
+
   @ApiPropertyOptional({
     description:
-      'Código sustento tributario SRI (ej: 01=Crédito tributario IVA). Si se omite, se usa codDocSustento como fallback.',
+      'Número de autorización del documento sustento (10, 37 o 49 dígitos)',
   })
   @IsOptional()
   @IsString()
-  @Matches(/^\d{2}$/, { message: 'codSustento debe tener 2 dígitos' })
-  codSustento?: string;
+  @Matches(/^(\d{10}|\d{37}|\d{49})$/, {
+    message: 'numAutDocSustento debe tener 10, 37 o 49 dígitos',
+  })
+  numAutDocSustento?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Fecha de registro contable del documento sustento (dd/mm/yyyy)',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{2}\/\d{2}\/\d{4}$/, {
+    message: 'La fecha debe tener el formato dd/mm/yyyy',
+  })
+  @EsFechaValida()
+  fechaRegistroContable?: string;
 
   @ApiPropertyOptional({
     description:
@@ -166,6 +193,14 @@ export class SujetoRetenidoDto {
   @IsString()
   @IsIn(['01', '02'])
   tipoSujetoRetenido?: '01' | '02';
+
+  @ApiPropertyOptional({
+    description: 'El sujeto retenido es parte relacionada (por defecto NO)',
+    enum: ['SI', 'NO'],
+  })
+  @IsOptional()
+  @IsIn(['SI', 'NO'])
+  parteRel?: 'SI' | 'NO';
 
   @ApiProperty({ description: 'Número de identificación del sujeto retenido' })
   @IsString()
@@ -257,6 +292,7 @@ export class CreateRetencionDto {
     type: [ImpuestoRetenidoDto],
   })
   @IsArray()
+  @ArrayMinSize(1, { message: 'Debe indicar al menos una retención' })
   @ValidateNested({ each: true })
   @Type(() => ImpuestoRetenidoDto)
   impuestos: ImpuestoRetenidoDto[];
@@ -270,6 +306,18 @@ export class CreateRetencionDto {
   @ValidateNested({ each: true })
   @Type(() => CampoAdicionalDto)
   infoAdicional?: CampoAdicionalDto[];
+
+  @ApiPropertyOptional({
+    description:
+      'Identificador del documento en el sistema que emite (p. ej. la compra). ' +
+      'Si ya existe una retención de este emisor con la misma referencia que está ' +
+      'autorizada o todavía puede autorizarse, se devuelve esa en lugar de emitir otra.',
+    maxLength: 100,
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  referenciaExterna?: string;
 }
 
 /**

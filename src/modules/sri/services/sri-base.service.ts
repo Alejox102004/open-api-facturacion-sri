@@ -105,7 +105,11 @@ export class SriBaseService {
    * Valida los códigos de retención contra el catálogo
    */
   async validarRetencionesCatalogo(
-    retenciones: Array<{ codigo: string; codigoRetencion: string }>,
+    retenciones: Array<{
+      codigo: string;
+      codigoRetencion: string;
+      porcentajeRetener?: number;
+    }>,
   ): Promise<void> {
     if (!retenciones || retenciones.length === 0) {
       return;
