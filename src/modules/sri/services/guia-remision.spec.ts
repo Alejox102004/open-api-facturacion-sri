@@ -94,6 +94,7 @@ describe('GuiaRemisionService', () => {
         .fn()
         .mockResolvedValue(opts.previas ?? []),
       updateComprobante: jest.fn().mockResolvedValue({}),
+      bloquearEnTransaccion: jest.fn().mockResolvedValue(undefined),
       executeInTransaction: jest.fn((fn: (client: unknown) => unknown) =>
         Promise.resolve(fn({ query: clientQuery })),
       ),
@@ -134,6 +135,7 @@ describe('GuiaRemisionService', () => {
       builder,
       {
         signXmlForEmisor: jest.fn().mockResolvedValue('<guia firmada/>'),
+        loadEmisorCertificate: jest.fn().mockResolvedValue(undefined),
       } as never,
       sriSoapClient as never,
       repository as never,
@@ -142,6 +144,7 @@ describe('GuiaRemisionService', () => {
           firmadoPath: 'firmados/gr.xml',
           autorizadoPath: undefined,
         }),
+        saveXml: jest.fn().mockReturnValue('autorizados/gr.xml'),
       } as never,
       base as never,
       { emit: jest.fn() } as never,
@@ -320,6 +323,54 @@ describe('GuiaRemisionService', () => {
         }),
         expect.anything(),
       );
+    });
+
+    it('guarda la guía PENDIENTE antes de enviarla y luego el resultado del SRI', async () => {
+      const { service, repository, sriSoapClient } = build();
+      await service.emitirGuiaRemision(dto());
+      expect(repository.createComprobante).toHaveBeenCalledWith(
+        expect.objectContaining({ estado: 'PENDIENTE' }),
+        expect.anything(),
+      );
+      expect(
+        repository.createComprobante.mock.invocationCallOrder[0],
+      ).toBeLessThan(
+        sriSoapClient.enviarYAutorizar.mock.invocationCallOrder[0],
+      );
+      expect(repository.updateComprobante).toHaveBeenCalledWith(
+        'gr-1',
+        expect.objectContaining({ estado: 'AUTORIZADO' }),
+      );
+      expect(repository.saveXml).toHaveBeenLastCalledWith({
+        comprobante_id: 'gr-1',
+        xml_autorizado_path: 'autorizados/gr.xml',
+      });
+    });
+
+    it('si otra petición la emite mientras espera el bloqueo, devuelve esa', async () => {
+      const { service, repository, sriSoapClient } = build();
+      const otra = {
+        id: 'gr-0',
+        clave_acceso: CLAVE_PREVIA,
+        estado: 'AUTORIZADO',
+        numero_autorizacion: CLAVE_PREVIA,
+      };
+      repository.findComprobantesByReferenciaExterna
+        .mockResolvedValueOnce([])
+        .mockResolvedValue([otra]);
+      const res = await service.emitirGuiaRemision(dto());
+      expect(res.claveAcceso).toBe(CLAVE_PREVIA);
+      expect(repository.getNextSecuencial).not.toHaveBeenCalled();
+      expect(sriSoapClient.enviarYAutorizar).not.toHaveBeenCalled();
+    });
+
+    it('sin punto de emisión registrado no envía nada al SRI', async () => {
+      const { service, repository, sriSoapClient } = build();
+      repository.findPuntoEmision.mockResolvedValue(null);
+      await expect(service.emitirGuiaRemision(dto())).rejects.toThrow(
+        /Punto de emisión/,
+      );
+      expect(sriSoapClient.enviarYAutorizar).not.toHaveBeenCalled();
     });
 
     it('con una guía autorizada para la misma referencia no emite otra', async () => {

@@ -1,5 +1,11 @@
-import { Injectable, Logger, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  BadRequestException,
+  ConflictException,
+} from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import type { PoolClient } from 'pg';
 import { ClaveAccesoService } from './clave-acceso.service';
 import { XmlBuilderService } from './xml-builder.service';
 import { XmlSignerService } from './xml-signer.service';
@@ -18,8 +24,10 @@ import {
 import { TipoComprobante, Ambiente, TipoEmision } from '../constants';
 import {
   buscarComprobantePrevio,
+  comprobanteVigente,
   TextosComprobantePrevio,
 } from '../utils/comprobante-previo';
+import { registrarResultadoSri } from '../utils/resultado-emision';
 
 const TEXTOS_GUIA_PREVIA: TextosComprobantePrevio = {
   identificador: 'GUIA_REMISION_EXISTENTE',
@@ -116,8 +124,8 @@ export class GuiaRemisionService {
    *  - con la misma referenciaExterna no emite otra guía mientras la anterior
    *    esté autorizada o pueda autorizarse (devuelve esa);
    *  - verifica el certificado antes de reservar el secuencial;
-   *  - si el SRI no responde, guarda la guía como PENDIENTE y devuelve su
-   *    clave para consultarla o reenviarla (nunca un número nuevo).
+   *  - guarda la guía como PENDIENTE antes de enviarla; si el SRI no responde
+   *    devuelve su clave para consultarla o reenviarla (nunca un número nuevo).
    *
    * Fechas (ficha técnica offline, error 82): fechaIniTransporte no puede ser
    * anterior a la fecha de emisión y fechaFinTransporte no puede ser anterior
@@ -174,16 +182,9 @@ export class GuiaRemisionService {
 
       // ─── FASE 0: No emitir dos guías para el mismo traslado ───
       if (dto.referenciaExterna && emisor) {
-        const previa = await buscarComprobantePrevio(
-          {
-            repository: this.repository,
-            sriSoapClient: this.sriSoapClient,
-            logger: this.logger,
-          },
+        const previa = await this.buscarGuiaPrevia(
           emisor.id,
-          TipoComprobante.GUIA_REMISION,
           dto.referenciaExterna,
-          TEXTOS_GUIA_PREVIA,
         );
         if (previa) {
           return previa;
@@ -203,78 +204,114 @@ export class GuiaRemisionService {
         );
       }
 
-      // ─── FASE 1: Transacción corta — Solo reservar secuencial ───
-      // Secuencial propio del tipo 06 en el punto de emisión (independiente
-      // del de facturas).
-      let secuencial: string;
-      if (dto.secuencial) {
-        secuencial = dto.secuencial.padStart(9, '0');
-        this.logger.log(`Usando secuencial GR proporcionado: ${secuencial}`);
-      } else {
-        if (!puntoEmisionInfo) {
-          throw new BadRequestException(
-            `No se puede generar secuencial automático: punto de emisión ${dto.emisor.establecimiento}-${dto.emisor.puntoEmision} no encontrado para emisor ${dto.emisor.ruc}`,
-          );
-        }
-        secuencial = await this.repository.executeInTransaction(
-          async (client) =>
-            this.repository.getNextSecuencial(
-              puntoEmisionInfo.punto_emision_id,
-              TipoComprobante.GUIA_REMISION,
-              client,
-            ),
+      // Sin punto de emisión en la base no se puede guardar la guía, y no se
+      // envía al SRI nada que no quede guardado.
+      if (!puntoEmisionInfo) {
+        throw new BadRequestException(
+          `Punto de emisión ${dto.emisor.establecimiento}-${dto.emisor.puntoEmision} no encontrado para emisor ${dto.emisor.ruc}. ` +
+            'Regístrelo antes de emitir.',
         );
-        this.logger.log(`Secuencial GR auto-generado: ${secuencial}`);
       }
 
-      // ─── FASE 2: Fuera de transacción — Firma + Envío al SRI ───
-      const claveAcceso = this.claveAccesoService.generate({
-        fechaEmision: parseFecha(fechaEmisionStr),
-        tipoComprobante: TipoComprobante.GUIA_REMISION,
-        ruc: dto.emisor.ruc,
-        ambiente,
-        establecimiento: dto.emisor.establecimiento,
-        puntoEmision: dto.emisor.puntoEmision,
-        secuencial,
-        tipoEmision,
-      });
+      const fechaEmision = parseFecha(fechaEmisionStr);
 
-      this.logger.log(`Clave de acceso GR generada: ${claveAcceso}`);
+      // Carga el certificado (y lo deja en caché) fuera de la transacción.
+      await this.xmlSignerService.loadEmisorCertificate(dto.emisor.ruc);
 
-      const guiaRemision = this.buildGuiaRemisionFromDto(
-        dto,
-        claveAcceso,
-        secuencial,
-        ambiente,
-        tipoEmision,
+      // ─── FASE 1: Transacción — bloquear, reservar secuencial, firmar y
+      // guardar la guía como PENDIENTE ───
+      const preparada = await this.repository.executeInTransaction(
+        async (client) => {
+          if (dto.referenciaExterna) {
+            await this.repository.bloquearEnTransaccion(
+              `${emisor.id}:${TipoComprobante.GUIA_REMISION}:${dto.referenciaExterna}`,
+              client,
+            );
+            const previas =
+              await this.repository.findComprobantesByReferenciaExterna(
+                emisor.id,
+                TipoComprobante.GUIA_REMISION,
+                dto.referenciaExterna,
+                client,
+              );
+            if (
+              previas.some(
+                (p) => p.clave_acceso && comprobanteVigente(p.estado),
+              )
+            ) {
+              // Otra petición la emitió mientras se esperaba el bloqueo
+              return null;
+            }
+          }
+
+          // Secuencial propio del tipo 06 en el punto de emisión
+          // (independiente del de facturas).
+          const secuencial = dto.secuencial
+            ? dto.secuencial.padStart(9, '0')
+            : await this.repository.getNextSecuencial(
+                puntoEmisionInfo.punto_emision_id,
+                TipoComprobante.GUIA_REMISION,
+                client,
+              );
+
+          const claveAcceso = this.claveAccesoService.generate({
+            fechaEmision,
+            tipoComprobante: TipoComprobante.GUIA_REMISION,
+            ruc: dto.emisor.ruc,
+            ambiente,
+            establecimiento: dto.emisor.establecimiento,
+            puntoEmision: dto.emisor.puntoEmision,
+            secuencial,
+            tipoEmision,
+          });
+          this.logger.log(`Clave de acceso GR generada: ${claveAcceso}`);
+
+          const guiaRemision = this.buildGuiaRemisionFromDto(
+            dto,
+            claveAcceso,
+            secuencial,
+            ambiente,
+            tipoEmision,
+          );
+          const xml = this.xmlBuilderService.buildGuiaRemision(guiaRemision);
+          const xmlFirmado = await this.xmlSignerService.signXmlForEmisor(
+            xml,
+            dto.emisor.ruc,
+          );
+
+          const comprobanteId = await this.persistirGuiaRemision(
+            dto,
+            emisor.id,
+            puntoEmisionInfo.punto_emision_id,
+            claveAcceso,
+            secuencial,
+            ambiente,
+            tipoEmision,
+            fechaEmisionStr,
+            xmlFirmado,
+            client,
+          );
+
+          return { comprobanteId, claveAcceso, xmlFirmado };
+        },
       );
-      const xml = this.xmlBuilderService.buildGuiaRemision(guiaRemision);
-      this.logger.log('XML de guía de remisión generado');
 
-      const xmlFirmado = await this.xmlSignerService.signXmlForEmisor(
-        xml,
-        dto.emisor.ruc,
-      );
-      this.logger.log('XML de guía de remisión firmado con XAdES-BES');
+      if (!preparada) {
+        const previa = await this.buscarGuiaPrevia(
+          emisor.id,
+          dto.referenciaExterna!,
+        );
+        if (previa) {
+          return previa;
+        }
+        throw new ConflictException(
+          'Otra emisión con la misma referencia acaba de cambiar de estado. Reintente.',
+        );
+      }
 
-      const persistir = (resultado: SriOperationResult) =>
-        puntoEmisionInfo
-          ? this.persistirGuiaRemision(
-              dto,
-              guiaRemision,
-              emisor.id,
-              puntoEmisionInfo.punto_emision_id,
-              claveAcceso,
-              secuencial,
-              ambiente,
-              tipoEmision,
-              fechaEmisionStr,
-              xml,
-              xmlFirmado,
-              resultado,
-            )
-          : Promise.resolve();
+      const { comprobanteId, claveAcceso, xmlFirmado } = preparada;
 
+      // ─── FASE 2: Fuera de transacción — Envío al SRI ───
       let resultado: SriOperationResult;
       try {
         resultado = await this.sriSoapClient.enviarYAutorizar(
@@ -282,23 +319,8 @@ export class GuiaRemisionService {
           claveAcceso,
         );
       } catch (error) {
-        if (!puntoEmisionInfo) {
-          throw error;
-        }
-        // El SRI no respondió: guardar como PENDIENTE y devolver la clave
-        // para consultar o reenviar ESTA guía, no emitir otra.
-        await persistir({
-          success: false,
-          claveAcceso,
-          estado: 'PENDIENTE',
-          mensajes: [
-            {
-              identificador: 'SRI_TIMEOUT',
-              mensaje: (error as Error).message,
-              tipo: 'ERROR',
-            },
-          ],
-        });
+        // El SRI no respondió. La guía ya está guardada como PENDIENTE:
+        // devolver su clave para consultar o reenviar ESTA guía, no otra.
         return {
           success: false,
           claveAcceso,
@@ -313,14 +335,23 @@ export class GuiaRemisionService {
         };
       }
 
-      // ─── FASE 3: Persistir resultado ───
-      if (puntoEmisionInfo) {
-        await persistir(resultado);
-      } else {
-        this.logger.warn(
-          'Punto de emisión no encontrado en BD, guía de remisión no persistida',
-        );
-      }
+      // ─── FASE 3: Guardar la respuesta del SRI ───
+      await registrarResultadoSri(
+        {
+          repository: this.repository,
+          xmlStorage: this.xmlStorage,
+          eventEmitter: this.eventEmitter,
+          logger: this.logger,
+        },
+        {
+          id: comprobanteId,
+          claveAcceso,
+          rucEmisor: dto.emisor.ruc,
+          fechaEmision,
+          tipoComprobante: TipoComprobante.GUIA_REMISION,
+        },
+        resultado,
+      );
 
       return this.mapResultToGuiaRemisionResponse(resultado);
     } catch (error) {
@@ -332,11 +363,11 @@ export class GuiaRemisionService {
   }
 
   /**
-   * Persists Guía de Remisión and all related data to database
+   * Guarda la guía (PENDIENTE) con sus destinatarios, detalles y XML firmado,
+   * dentro de la transacción de emisión. Devuelve el id del comprobante.
    */
   private async persistirGuiaRemision(
     dto: CreateGuiaRemisionDto,
-    guiaRemision: GuiaRemision,
     emisorId: string,
     puntoEmisionId: string,
     claveAcceso: string,
@@ -344,142 +375,143 @@ export class GuiaRemisionService {
     ambiente: string,
     tipoEmision: string,
     fechaEmisionStr: string,
-    xmlSinFirma: string,
     xmlFirmado: string,
-    resultado: SriOperationResult,
-  ): Promise<void> {
-    try {
-      await this.repository.executeInTransaction(async (client) => {
-        // 1. Create main comprobante record
-        const comprobante = await this.repository.createComprobante(
-          {
-            emisor_id: emisorId,
-            punto_emision_id: puntoEmisionId,
-            tipo_comprobante: TipoComprobante.GUIA_REMISION,
-            ambiente,
-            tipo_emision: tipoEmision,
-            secuencial,
-            clave_acceso: claveAcceso,
-            fecha_emision: fechaEmisionStr.split('/').reverse().join('-'),
-            id_referencia_externa: dto.referenciaExterna || undefined,
-            estado: resultado.success ? 'AUTORIZADO' : resultado.estado,
-            estado_sri: resultado.estado,
-            fecha_autorizacion: resultado.fechaAutorizacion,
-            numero_autorizacion: resultado.numeroAutorizacion || claveAcceso,
-            // Campos específicos de Guía de Remisión
-            dir_partida: dto.dirPartida,
-            placa: dto.placa,
-            ruc_transportista: dto.rucTransportista,
-            razon_social_transportista: dto.razonSocialTransportista,
-            tipo_identificacion_transportista:
-              dto.tipoIdentificacionTransportista,
-            fecha_ini_transporte: dto.fechaIniTransporte
-              .split('/')
-              .reverse()
-              .join('-'),
-            fecha_fin_transporte: dto.fechaFinTransporte
-              .split('/')
-              .reverse()
-              .join('-'),
-          },
-          client,
-        );
+    client: PoolClient,
+  ): Promise<string> {
+    // 1. Create main comprobante record
+    const comprobante = await this.repository.createComprobante(
+      {
+        emisor_id: emisorId,
+        punto_emision_id: puntoEmisionId,
+        tipo_comprobante: TipoComprobante.GUIA_REMISION,
+        ambiente,
+        tipo_emision: tipoEmision,
+        secuencial,
+        clave_acceso: claveAcceso,
+        fecha_emision: fechaEmisionStr.split('/').reverse().join('-'),
+        id_referencia_externa: dto.referenciaExterna || undefined,
+        estado: 'PENDIENTE',
+        estado_sri: 'PENDIENTE',
+        numero_autorizacion: claveAcceso,
+        // Campos específicos de Guía de Remisión
+        dir_partida: dto.dirPartida,
+        placa: dto.placa,
+        ruc_transportista: dto.rucTransportista,
+        razon_social_transportista: dto.razonSocialTransportista,
+        tipo_identificacion_transportista: dto.tipoIdentificacionTransportista,
+        fecha_ini_transporte: dto.fechaIniTransporte
+          .split('/')
+          .reverse()
+          .join('-'),
+        fecha_fin_transporte: dto.fechaFinTransporte
+          .split('/')
+          .reverse()
+          .join('-'),
+      },
+      client,
+    );
 
-        this.logger.log(`Guía de Remisión creada con ID: ${comprobante.id}`);
+    this.logger.log(`Guía de Remisión creada con ID: ${comprobante.id}`);
 
-        // 2. Create destinatarios and their detalles
-        for (const dest of dto.destinatarios) {
-          // Insert destinatario
-          const destResult = await client.query(
-            `INSERT INTO guia_destinatarios 
+    // 2. Create destinatarios and their detalles
+    for (const dest of dto.destinatarios) {
+      // Insert destinatario
+      const destResult = await client.query(
+        `INSERT INTO guia_destinatarios 
              (comprobante_id, tipo_identificacion_destinatario, identificacion_destinatario, razon_social_destinatario,
               dir_destinatario, email_destinatario, motivo_traslado, cod_doc_sustento, num_doc_sustento, fecha_emision_doc_sustento,
               cod_estab_destino, ruta, num_aut_doc_sustento)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              RETURNING id`,
-            [
-              comprobante.id,
-              tipoIdentificacionDestinatario(dest),
-              dest.identificacionDestinatario,
-              dest.razonSocialDestinatario,
-              dest.dirDestinatario,
-              dest.emailDestinatario,
-              dest.motivoTraslado,
-              dest.codDocSustento,
-              dest.numDocSustento,
-              dest.fechaEmisionDocSustento?.split('/').reverse().join('-'),
-              dest.codEstabDestino,
-              dest.ruta,
-              dest.numAutDocSustento,
-            ],
-          );
-          const destinatarioId = destResult.rows[0].id;
+        [
+          comprobante.id,
+          tipoIdentificacionDestinatario(dest),
+          dest.identificacionDestinatario,
+          dest.razonSocialDestinatario,
+          dest.dirDestinatario,
+          dest.emailDestinatario,
+          dest.motivoTraslado,
+          dest.codDocSustento,
+          dest.numDocSustento,
+          dest.fechaEmisionDocSustento?.split('/').reverse().join('-'),
+          dest.codEstabDestino,
+          dest.ruta,
+          dest.numAutDocSustento,
+        ],
+      );
+      const destinatarioId = destResult.rows[0].id;
 
-          // Insert detalles for this destinatario
-          for (const det of dest.detalles) {
-            await client.query(
-              `INSERT INTO guia_detalles 
+      // Insert detalles for this destinatario
+      for (const det of dest.detalles) {
+        await client.query(
+          `INSERT INTO guia_detalles 
                (destinatario_id, codigo_interno, codigo_adicional, descripcion, cantidad)
                VALUES ($1, $2, $3, $4, $5)`,
-              [
-                destinatarioId,
-                det.codigoInterno ?? '',
-                det.codigoAdicional,
-                det.descripcion,
-                det.cantidad,
-              ],
-            );
-          }
-        }
-
-        // 3. Save signed XML always (needed for retry), authorized only if authorized
-        const fechaEmision = parseFecha(fechaEmisionStr);
-        const xmlPaths = this.xmlStorage.saveAllXmls(
-          dto.emisor.ruc,
-          claveAcceso,
-          fechaEmision,
-          undefined,
-          xmlFirmado, // firmado - always save for retry
-          resultado.xmlAutorizado,
+          [
+            destinatarioId,
+            det.codigoInterno ?? '',
+            det.codigoAdicional,
+            det.descripcion,
+            det.cantidad,
+          ],
         );
-        await this.repository.saveXml(
-          {
-            comprobante_id: comprobante.id!,
-            xml_firmado_path: xmlPaths.firmadoPath,
-            xml_autorizado_path: xmlPaths.autorizadoPath,
-          },
-          client,
-        );
-
-        // 4. Create info adicional
-        if (dto.infoAdicional && dto.infoAdicional.length > 0) {
-          await this.repository.createInfoAdicional(
-            dto.infoAdicional.map((info) => ({
-              comprobante_id: comprobante.id!,
-              nombre: info.nombre,
-              valor: info.valor,
-            })),
-            client,
-          );
-        }
-
-        this.logger.log(
-          `Guía de Remisión ${claveAcceso} persistida correctamente`,
-        );
-      });
-    } catch (error) {
-      this.logger.error(
-        `CRÍTICO: GR ${claveAcceso} autorizada por SRI pero NO persistida: ${(error as Error).message}`,
-      );
-      this.eventEmitter.emit('comprobante.persistencia_fallida', {
-        claveAcceso,
-        emisorRuc: dto.emisor.ruc,
-        tipoComprobante: TipoComprobante.GUIA_REMISION,
-        error: (error as Error).message,
-        timestamp: new Date(),
-      });
-      throw error;
+      }
     }
+
+    // 3. XML firmado: es el que se reenvía si el SRI no responde
+    const fechaEmision = parseFecha(fechaEmisionStr);
+    const xmlPaths = this.xmlStorage.saveAllXmls(
+      dto.emisor.ruc,
+      claveAcceso,
+      fechaEmision,
+      undefined,
+      xmlFirmado,
+    );
+    await this.repository.saveXml(
+      {
+        comprobante_id: comprobante.id!,
+        xml_firmado_path: xmlPaths.firmadoPath,
+      },
+      client,
+    );
+
+    // 4. Create info adicional
+    if (dto.infoAdicional && dto.infoAdicional.length > 0) {
+      await this.repository.createInfoAdicional(
+        dto.infoAdicional.map((info) => ({
+          comprobante_id: comprobante.id!,
+          nombre: info.nombre,
+          valor: info.valor,
+        })),
+        client,
+      );
+    }
+
+    this.logger.log(`Guía de Remisión ${claveAcceso} persistida correctamente`);
+
+    return comprobante.id!;
+  }
+
+  /**
+   * Busca una guía anterior del emisor con la misma referencia externa que
+   * esté autorizada o que todavía pueda autorizarse.
+   */
+  private async buscarGuiaPrevia(
+    emisorId: string,
+    referenciaExterna: string,
+  ): Promise<GuiaRemisionResponseDto | null> {
+    return buscarComprobantePrevio(
+      {
+        repository: this.repository,
+        sriSoapClient: this.sriSoapClient,
+        logger: this.logger,
+        xmlStorage: this.xmlStorage,
+      },
+      emisorId,
+      TipoComprobante.GUIA_REMISION,
+      referenciaExterna,
+      TEXTOS_GUIA_PREVIA,
+    );
   }
 
   /**
