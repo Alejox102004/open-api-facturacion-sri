@@ -176,9 +176,12 @@ export class CertificateController {
         filename: (req, file, cb) => {
           // Prefijo único: antes dos emisores que subían "firma.p12" se pisaban
           // el archivo (y la validación fallida de uno borraba el del otro).
+          const sanitized = sanitizeFilename(file.originalname);
+          const safeBase =
+            sanitized.length > 180 ? `${sanitized.slice(0, 176)}.p12` : sanitized;
           cb(
             null,
-            `__`,
+            `${Date.now()}_${randomBytes(4).toString('hex')}_${safeBase}`,
           );
         },
       }),
@@ -307,8 +310,25 @@ export class CertificateController {
         throw error;
       }
 
+      const rawMessage = (error as Error).message || '';
+      if (
+        /invalid password|mac could not be verified|pkcs#12 mac|decrypt/i.test(
+          rawMessage,
+        )
+      ) {
+        throw new BadRequestException(
+          'La contraseña de la firma electrónica es incorrecta. Verifícala e inténtalo de nuevo.',
+        );
+      }
+
+      if (/asn\.1|der|too few bytes|pkcs#12/i.test(rawMessage)) {
+        throw new BadRequestException(
+          'El archivo seleccionado no es una firma electrónica (.p12) válida o está dañado.',
+        );
+      }
+
       throw new BadRequestException(
-        `Error al validar el certificado: ${(error as Error).message}. Verifique la contraseña.`,
+        `No se pudo validar el certificado: ${rawMessage}. Verifica el archivo y la contraseña.`,
       );
     }
   }
