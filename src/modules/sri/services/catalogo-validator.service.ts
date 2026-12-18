@@ -141,22 +141,50 @@ export class CatalogoValidatorService {
     return { valid: true, retencion };
   }
 
+  /**
+   * Valida cada retención contra el catálogo. El impuesto lo dice `codigo`
+   * (tabla 19: 1 = renta, 2 = IVA, 6 = ISD), no la forma del código de
+   * retención: los de IVA son 1, 2, 3, 7, 8, 9, 10 y 11 (tabla 20).
+   * En renta e IVA el porcentaje también tiene que ser el del catálogo.
+   */
   async validateRetenciones(
-    retenciones: Array<{ codigo: string; codigoRetencion: string }>,
+    retenciones: Array<{
+      codigo: string;
+      codigoRetencion: string;
+      porcentajeRetener?: number;
+    }>,
   ): Promise<{ valid: boolean; errors: string[] }> {
     const errors: string[] = [];
+    const tipos: Record<string, string> = {
+      '1': 'RENTA',
+      '2': 'IVA',
+      '6': 'ISD',
+    };
 
     for (const ret of retenciones) {
-      let tipo = 'RENTA';
-      if (ret.codigoRetencion.startsWith('7')) {
-        tipo = 'IVA';
-      } else if (ret.codigoRetencion.startsWith('45')) {
-        tipo = 'ISD';
+      const tipo = tipos[ret.codigo];
+      if (!tipo) {
+        errors.push(
+          `Impuesto a retener ${ret.codigo} no válido (1 = renta, 2 = IVA, 6 = ISD)`,
+        );
+        continue;
       }
 
       const result = await this.validateRetencion(tipo, ret.codigoRetencion);
-      if (!result.valid && result.error) {
-        errors.push(result.error);
+      if (!result.valid || !result.retencion) {
+        if (result.error) errors.push(result.error);
+        continue;
+      }
+
+      const esperado = result.retencion.porcentaje;
+      if (
+        tipo !== 'ISD' &&
+        ret.porcentajeRetener !== undefined &&
+        Math.abs(Number(ret.porcentajeRetener) - esperado) > 0.001
+      ) {
+        errors.push(
+          `El código de retención ${ret.codigoRetencion} (${tipo}) es del ${esperado}% y se envió ${ret.porcentajeRetener}%`,
+        );
       }
     }
 

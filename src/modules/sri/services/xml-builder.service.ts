@@ -461,10 +461,12 @@ export class XmlBuilderService {
       const key = `${imp.codDocSustento}-${imp.numDocSustento}`;
       if (!docsMap.has(key)) {
         docsMap.set(key, {
-          codSustento: imp.codSustento || imp.codDocSustento,
+          codSustento: imp.codSustento,
           codDocSustento: imp.codDocSustento,
           numDocSustento: imp.numDocSustento,
           fechaEmisionDocSustento: imp.fechaEmisionDocSustento,
+          fechaRegistroContable: imp.fechaRegistroContable,
+          numAutDocSustento: imp.numAutDocSustento,
           pagoLocExt: imp.pagoLocExt || '01', // Default: Local
           totalSinImpuestos: imp.totalSinImpuestos,
           importeTotal: imp.importeTotal,
@@ -489,6 +491,12 @@ export class XmlBuilderService {
       codDocSustento: doc.codDocSustento,
       numDocSustento: doc.numDocSustento.replace(/-/g, ''), // Remove dashes for 15-digit format
       fechaEmisionDocSustento: doc.fechaEmisionDocSustento,
+      ...(doc.fechaRegistroContable
+        ? { fechaRegistroContable: doc.fechaRegistroContable }
+        : {}),
+      ...(doc.numAutDocSustento
+        ? { numAutDocSustento: doc.numAutDocSustento }
+        : {}),
       pagoLocExt: doc.pagoLocExt,
       totalSinImpuestos: this.formatDecimal(doc.totalSinImpuestos, 2),
       importeTotal: this.formatDecimal(doc.importeTotal, 2),

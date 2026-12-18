@@ -87,27 +87,21 @@ Códigos oficiales utilizados en la facturación electrónica de Ecuador.
 
 ## Tipos de Retención
 
-### Renta
+Los códigos y porcentajes vigentes están en la tabla `catalogo_retenciones`
+(`GET /catalogos/retenciones`). Ver [retenciones.md](retenciones.md).
 
-| Código | Descripción                  | Porcentaje |
-| ------ | ---------------------------- | ---------- |
-| `303`  | Honorarios profesionales     | 10%        |
-| `304`  | Predomina intelecto          | 8%         |
-| `307`  | Predomina mano de obra       | 2%         |
-| `309`  | Publicidad y comunicación    | 1%         |
-| `310`  | Transporte privado           | 1%         |
-| `312`  | Transferencia bienes muebles | 1%         |
-| `322`  | Seguros y reaseguros         | 1%         |
+### IVA (tabla 20 de la ficha técnica)
 
-### IVA
-
-| Código | Descripción        | Porcentaje |
-| ------ | ------------------ | ---------- |
-| `1`    | Retención 10% IVA  | 10%        |
-| `2`    | Retención 20% IVA  | 20%        |
-| `3`    | Retención 30% IVA  | 30%        |
-| `4`    | Retención 70% IVA  | 70%        |
-| `5`    | Retención 100% IVA | 100%       |
+| Código | Porcentaje |
+| ------ | ---------- |
+| `9`    | 10%        |
+| `10`   | 20%        |
+| `1`    | 30%        |
+| `11`   | 50%        |
+| `2`    | 70%        |
+| `3`    | 100%       |
+| `7`    | 0%         |
+| `8`    | No procede |
 
 ---
 

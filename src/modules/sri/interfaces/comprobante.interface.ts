@@ -264,7 +264,9 @@ export interface ImpuestoRetenido {
   porcentajeRetener: number;
   valorRetenido: number;
   codDocSustento: string;
-  codSustento?: string; // Tipo sustento tributario (distinto de codDocSustento)
+  codSustento: string; // Tipo sustento tributario (distinto de codDocSustento)
+  numAutDocSustento?: string; // Autorización del documento (10, 37 o 49 dígitos)
+  fechaRegistroContable?: string;
   numDocSustento: string;
   fechaEmisionDocSustento: string;
   totalSinImpuestos: number;

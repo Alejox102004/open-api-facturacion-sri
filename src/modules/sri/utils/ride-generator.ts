@@ -12,6 +12,11 @@ import {
   totalesFactura,
   totalesNotaCredito,
 } from './ride-nota-credito';
+import {
+  ComprobanteRetencionXml,
+  DatosRetencion,
+  leerRetencion,
+} from './ride-retencion';
 
 // ─── Layout constants ────────────────────────────────────────────────────────
 const M      = 30;               // left/right margin
@@ -132,6 +137,7 @@ export class RideGenerator {
     let adicional: any[] = [];
 
     let modificacion: DatosModificacion | null = null;
+    let retencion: DatosRetencion | null = null;
 
     if (comp.factura) {
       info      = comp.factura.infoFactura         ?? {};
@@ -142,6 +148,11 @@ export class RideGenerator {
       tipo = 'NOTA DE CRÉDITO';
       ({ info, it, detalles, adicional, modificacion } = leerNotaCredito(
         comp.notaCredito as NotaCreditoXml,
+      ));
+    } else if (comp.comprobanteRetencion) {
+      tipo = 'COMPROBANTE DE RETENCIÓN';
+      ({ info, it, adicional, datos: retencion } = leerRetencion(
+        comp.comprobanteRetencion as ComprobanteRetencionXml,
       ));
     } else {
       const rk = Object.keys(comp)[0];
@@ -353,6 +364,12 @@ export class RideGenerator {
       Y -= BH + 10;
     }
 
+    // La retención no tiene productos ni formas de pago: cuerpo propio.
+    if (retencion) {
+      dibujarCuerpoRetencion(pdfDoc, page, font, bold, Y, retencion, adicional);
+      return Buffer.from(await pdfDoc.save());
+    }
+
     // ══════════════════════════════════════════════════════════════════════════
     // § 3  DATOS DEL RECEPTOR
     // ══════════════════════════════════════════════════════════════════════════
@@ -562,5 +579,121 @@ export class RideGenerator {
 
     const pdfBytes = await pdfDoc.save();
     return Buffer.from(pdfBytes);
+  }
+}
+
+// ─── Comprobante de retención (tipo 07) ──────────────────────────────────────
+
+/**
+ * Dibuja el cuerpo del RIDE de la retención: sujeto retenido, una fila por
+ * impuesto retenido, el total y la información adicional.
+ */
+function dibujarCuerpoRetencion(
+  pdfDoc: PDFDocument,
+  firstPage: PDFPage,
+  font: PDFFont,
+  bold: PDFFont,
+  startY: number,
+  datos: DatosRetencion,
+  adicional: CampoAdicionalXml[],
+): void {
+  let page = firstPage;
+  let Y = startY;
+
+  const asegurar = (alto: number): boolean => {
+    if (Y - alto >= M) return false;
+    page = pdfDoc.addPage([PAGE_W, PAGE_H]);
+    Y = PAGE_H - M;
+    return true;
+  };
+
+  // § 3 Sujeto retenido
+  const BH = 40;
+  BOX(page, M, Y, CW, BH);
+  T(page, 'Razón Social / Nombres y Apellidos:', M + 8, Y - 15, 8, bold, 160);
+  T(page, datos.sujeto, M + 175, Y - 15, 8, font, CW - 185);
+  T(page, 'Identificación:', M + 8, Y - 29, 8, bold, 80);
+  T(page, datos.identificacion, M + 85, Y - 29, 8, font, 120);
+  T(page, 'Fecha Emisión:', M + 220, Y - 29, 8, bold, 80);
+  T(page, datos.fechaEmision, M + 305, Y - 29, 8, font, 80);
+  Y -= BH + 10;
+
+  // § 4 Retenciones
+  const cols = [
+    { l: 'Comprobante', w: 78, a: 'l' },
+    { l: 'Número', w: 92, a: 'l' },
+    { l: 'Fecha Emisión', w: 60, a: 'l' },
+    { l: 'Ejercicio Fiscal', w: 60, a: 'l' },
+    { l: 'Base Imponible', w: 68, a: 'r' },
+    { l: 'Impuesto', w: 45, a: 'l' },
+    { l: 'Código', w: 36, a: 'l' },
+    { l: '% Ret.', w: 36, a: 'r' },
+    { l: 'Valor Retenido', w: 60, a: 'r' },
+  ];
+  const RH = 16;
+  const fila = (vals: string[], f: PDFFont) => {
+    let cx = M;
+    cols.forEach((c, i) => {
+      if (c.a === 'r') TR(page, vals[i], cx, Y - RH + 5, c.w - 3, 7, f);
+      else T(page, vals[i], cx + 4, Y - RH + 5, 7, f, c.w - 6);
+      cx += c.w;
+      if (cx < M + CW) VL(page, cx, Y, RH, 0.3);
+    });
+    Y -= RH;
+  };
+  const encabezado = () => {
+    page.drawRectangle({
+      x: M,
+      y: Y - RH,
+      width: CW,
+      height: RH,
+      color: rgb(0.95, 0.95, 0.95),
+      borderColor: BLACK,
+      borderWidth: 0.5,
+    });
+    fila(
+      cols.map((c) => c.l),
+      bold,
+    );
+  };
+  encabezado();
+  datos.filas.forEach((r) => {
+    if (asegurar(RH)) encabezado();
+    BOX(page, M, Y, CW, RH);
+    fila(
+      [
+        r.comprobante,
+        r.numero,
+        r.fecha,
+        r.periodo,
+        r.base,
+        r.impuesto,
+        r.codigo,
+        r.porcentaje,
+        r.valor,
+      ],
+      font,
+    );
+  });
+  asegurar(RH);
+  BOX(page, M + CW - 200, Y, 200, RH);
+  T(page, 'TOTAL RETENIDO', M + CW - 194, Y - RH + 5, 7.5, bold, 120);
+  TR(page, datos.total, M + CW - 70, Y - RH + 5, 67, 8, bold);
+  Y -= RH + 10;
+
+  // § 5 Información adicional
+  if (adicional.length > 0) {
+    const ROW_H = 13;
+    asegurar(ROW_H * 2);
+    BOX(page, M, Y, CW, ROW_H);
+    TC(page, 'INFORMACIÓN ADICIONAL', M, Y - ROW_H + 4, CW, 7, bold);
+    Y -= ROW_H;
+    adicional.forEach((a) => {
+      asegurar(ROW_H);
+      BOX(page, M, Y, CW, ROW_H);
+      T(page, `${s(a.$?.nombre ?? 'Dato')}:`, M + 4, Y - ROW_H + 4, 6.5, bold, 120);
+      T(page, s(a._ ?? a), M + 128, Y - ROW_H + 4, 6.5, font, CW - 134);
+      Y -= ROW_H;
+    });
   }
 }

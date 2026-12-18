@@ -1,8 +1,7 @@
 # Comprobante de Retención
 
-Comprobante electrónico tipo `07` emitido por agentes de retención.
-
----
+Comprobante electrónico tipo `07`, versión 2.0.0 (Anexo 10 de la ficha técnica
+offline 2.34). Incluye la información del módulo de compras del ATS.
 
 ## Endpoint
 
@@ -10,90 +9,68 @@ Comprobante electrónico tipo `07` emitido por agentes de retención.
 POST /sri/emitir/retencion
 ```
 
----
-
-## Estructura del JSON
+## Ejemplo
 
 ```json
 {
-  "fechaEmision": "30/01/2026",
-  "emisor": { ... },
-  "sujeto": {
+  "fechaEmision": "12/12/2026",
+  "periodoFiscal": "12/2026",
+  "referenciaExterna": "retencion:7",
+  "emisor": { "...": "ver factura" },
+  "sujetoRetenido": {
     "tipoIdentificacion": "04",
-    "identificacion": "0992877000001",
+    "identificacion": "1790011111001",
     "razonSocial": "PROVEEDOR S.A.",
-    "email": "proveedor@empresa.com"
+    "parteRel": "NO"
   },
-  "periodoFiscal": "01/2026",
-  "retenciones": [
+  "impuestos": [
     {
       "codigo": "1",
-      "codigoRetencion": "303",
-      "baseImponible": 1000.00,
-      "porcentajeRetener": 10,
-      "valorRetenido": 100.00,
+      "codigoRetencion": "312",
+      "baseImponible": 100.0,
+      "porcentajeRetener": 2,
+      "valorRetenido": 2.0,
+      "codSustento": "06",
       "codDocSustento": "01",
-      "numDocSustento": "001-001-000000001",
-      "fechaEmisionDocSustento": "15/01/2026"
+      "numDocSustento": "001-002-000000123",
+      "fechaEmisionDocSustento": "10/12/2026",
+      "fechaRegistroContable": "11/12/2026",
+      "numAutDocSustento": "(10, 37 o 49 dígitos)",
+      "totalSinImpuestos": 100.0,
+      "importeTotal": 115.0,
+      "formaPago": "20",
+      "impuestosDocSustento": [
+        {
+          "codImpuestoDocSustento": "2",
+          "codigoPorcentaje": "4",
+          "baseImponible": 100.0,
+          "tarifa": 15,
+          "valorImpuesto": 15.0
+        }
+      ]
     }
   ]
 }
 ```
 
----
+## Reglas
 
-## Campos del Sujeto Retenido
+- `codigo` dice el impuesto: `1` renta, `2` IVA, `6` ISD. El código de retención
+  se busca en el catálogo de ese impuesto y el porcentaje tiene que coincidir.
+- Códigos de IVA (tabla 20): `9` 10%, `10` 20%, `1` 30%, `11` 50%, `2` 70%,
+  `3` 100%, `7` retención en cero, `8` no procede.
+- Códigos de renta: `GET /catalogos/retenciones`. Vigentes desde el 1 de marzo
+  de 2026 (Res. NAC-DGERCGC26-00000009).
+- `codSustento` (tabla 5 del ATS) es obligatorio y no es lo mismo que
+  `codDocSustento` (tipo de documento).
+- `valorRetenido` tiene que ser base × porcentaje (±1 centavo).
+- `referenciaExterna`: si ya hay una retención vigente con la misma referencia se
+  devuelve esa, no se emite otra. Se guarda `PENDIENTE` antes de enviarla al SRI.
 
-| Campo                | Tipo   | Obligatorio | Descripción              |
-| -------------------- | ------ | ----------- | ------------------------ |
-| `tipoIdentificacion` | string | ✅          | Código tipo ID           |
-| `identificacion`     | string | ✅          | RUC/Cédula del proveedor |
-| `razonSocial`        | string | ✅          | Razón social             |
-| `email`              | string | ❌          | Email para notificación  |
+## Actualizar el catálogo en una base existente
 
----
+```
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/2026-12-15-catalogo-retenciones.sql
+```
 
-## Campos de Retención
-
-| Campo                     | Tipo   | Obligatorio | Descripción           |
-| ------------------------- | ------ | ----------- | --------------------- |
-| `codigo`                  | string | ✅          | `1`=Renta, `2`=IVA    |
-| `codigoRetencion`         | string | ✅          | Código del porcentaje |
-| `baseImponible`           | number | ✅          | Base para cálculo     |
-| `porcentajeRetener`       | number | ✅          | Porcentaje a retener  |
-| `valorRetenido`           | number | ✅          | Valor calculado       |
-| `codDocSustento`          | string | ✅          | Tipo doc. sustento    |
-| `numDocSustento`          | string | ✅          | Número doc. sustento  |
-| `fechaEmisionDocSustento` | string | ✅          | Fecha doc. sustento   |
-
----
-
-## Códigos de Retención Renta
-
-| Código | Concepto                  | %   |
-| ------ | ------------------------- | --- |
-| `303`  | Honorarios profesionales  | 10% |
-| `304`  | Predomina el intelecto    | 8%  |
-| `307`  | Predomina mano de obra    | 2%  |
-| `309`  | Publicidad y comunicación | 1%  |
-| `310`  | Transporte privado        | 1%  |
-| `312`  | Bienes muebles            | 1%  |
-| `322`  | Seguros                   | 1%  |
-
----
-
-## Códigos de Retención IVA
-
-| Código | Concepto                | %    |
-| ------ | ----------------------- | ---- |
-| `1`    | Retención IVA Bienes    | 30%  |
-| `2`    | Retención IVA Servicios | 70%  |
-| `3`    | Retención IVA Total     | 100% |
-
----
-
-## Periodo Fiscal
-
-Formato: `MM/YYYY`
-
-Ejemplo: `01/2026` (Enero 2026)
+Después hay que reiniciar el microservicio: el catálogo se guarda en memoria.
